@@ -543,6 +543,137 @@ def cmd_fetch(args: argparse.Namespace) -> int:
     return 0
 
 
+def resolve_steam64(cache_dir: Path, given: str | None) -> str:
+    """Infer the id from the cache when not given; refuse if ambiguous."""
+    if given:
+        return str(given)
+    ids = sorted(p.stem.removeprefix("profile_") for p in cache_dir.glob("profile_*.json"))
+    if not ids:
+        raise CoachError(f"no profile_*.json in {cache_dir}; run `leetify fetch` first")
+    if len(ids) > 1:
+        raise CoachError(
+            f"{len(ids)} profiles cached ({', '.join(ids)}); pass --steam64-id to pick one"
+        )
+    return ids[0]
+
+
+def load_cache(
+    cache_dir: Path, steam64: str
+) -> tuple[dict[str, Any], list[Any], list[dict[str, Any]]]:
+    """Read the three cache shapes, validating types and cross-file identity."""
+    profile_path, matches_path = cache_paths(cache_dir, steam64)
+    profile = read_json(profile_path)
+    matches = read_json(matches_path)
+    if not isinstance(profile, dict):
+        raise CoachError(f"cache file {profile_path} is unreadable; run `leetify fetch --force`")
+    if not isinstance(matches, list):
+        raise CoachError(f"cache file {matches_path} is unreadable; run `leetify fetch --force`")
+
+    # Without the filename key, `fetch A` then `fetch --steam64-id B` makes zero
+    # requests and reports A's numbers as B's. Worse, a partial cache blends them.
+    prof_id = str(profile.get("steam64_id") or "")
+    if prof_id and prof_id != steam64:
+        raise CoachError(
+            f"{profile_path} holds steam64 {prof_id}, not {steam64}; "
+            "the cache is blended -- run `leetify fetch --force`"
+        )
+    match_ids = {
+        str(r.get("steam64_id"))
+        for m in matches if isinstance(m, Mapping)
+        for r in (m.get("stats") or []) if isinstance(r, Mapping)
+    }
+    if match_ids and match_ids != {steam64}:
+        raise CoachError(
+            f"{matches_path} holds rows for {sorted(match_ids)}, not just {steam64}; "
+            "run `leetify fetch --force`"
+        )
+
+    lobbies: list[dict[str, Any]] = []
+    for path in sorted(cache_dir.glob("match_*.json")):
+        doc = read_json(path)
+        if isinstance(doc, dict) and isinstance(doc.get("stats"), list):
+            lobbies.append(doc)
+        else:
+            print(f"warning: ignoring malformed peer lobby {path}", file=sys.stderr)
+    return profile, matches, lobbies
+
+
+def build_window(
+    profile: Mapping[str, Any],
+    matches: Sequence[Any],
+    last: int,
+) -> dict[str, Any]:
+    """The last `last` matches, then Premier-only.
+
+    Sliced then filtered, not filtered then sliced -- see "Spec deviations". Sorted
+    ascending by finished_at so window[0] is oldest: the array is newest-first, so
+    matches[:30] silently gets the OLDEST 30 (preaim 10.60, reaction 661ms) --
+    plausible numbers, ~50ms wrong, caught by nothing.
+    """
+    if last < 1:
+        raise CoachError("--last must be at least 1")
+
+    meta = {
+        str(m.get("id")): m
+        for m in profile.get("recent_matches") or []
+        if isinstance(m, Mapping)
+    }
+    dated: list[Mapping[str, Any]] = []
+    dropped_no_timestamp = 0
+    for m in matches:
+        if not isinstance(m, Mapping) or not m.get("finished_at"):
+            dropped_no_timestamp += 1
+            continue
+        dated.append(m)
+    if dropped_no_timestamp:
+        print(
+            f"warning: dropped {dropped_no_timestamp} match(es) with no finished_at",
+            file=sys.stderr,
+        )
+    # finished_at is the one field never passed through num(); a null raises TypeError.
+    dated.sort(key=lambda m: m.get("finished_at") or "")
+    sliced = dated[-last:]
+
+    rows: list[dict[str, Any]] = []
+    kept: list[Mapping[str, Any]] = []
+    excluded_non_premier = 0
+    skipped = 0
+    warned = False
+    for m in sliced:
+        info = meta.get(str(m.get("id"))) or {}
+        rank_type = info.get("rank_type")
+        if rank_type is not None and rank_type != PREMIER:
+            excluded_non_premier += 1
+            continue
+        stats = m.get("stats")
+        if not stats:          # an empty list is an IndexError, and that is the shape
+            skipped += 1       # a private profile most plausibly returns
+            if not warned:
+                print("warning: skipping match(es) with no stats rows", file=sys.stderr)
+                warned = True
+            continue
+        row = normalize_row(stats[0])
+        row["match_id"] = str(m.get("id"))
+        row["finished_at"] = m.get("finished_at")
+        row["map_name"] = m.get("map_name")
+        row["outcome"] = info.get("outcome")
+        row["rank"] = num(info, "rank")
+        row["team_scores"] = m.get("team_scores")
+        rows.append(row)
+        kept.append(m)
+
+    return {
+        "rows": rows,
+        "matches": kept,
+        "size": len(rows),
+        "start": rows[0]["finished_at"] if rows else None,
+        "end": rows[-1]["finished_at"] if rows else None,
+        "skipped": skipped,
+        "excluded_non_premier": excluded_non_premier,
+        "dropped_no_timestamp": dropped_no_timestamp,
+    }
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="leetify", description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)

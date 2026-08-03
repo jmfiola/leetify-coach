@@ -972,11 +972,21 @@ def changed_block(rows: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
 
     for field in COACHING_FIELDS:
         if field in COUNT_FIELDS:
+            # Same rule as recent_block: numerator and denominator must cover the same
+            # matches. Counting utility from rows whose rounds are excluded inflated
+            # one half against the other and manufactured three "real trends" of +96%
+            # to +243% -- with a whole-window rate below BOTH halves it split into.
             def half_value(group: Sequence[Mapping[str, Any]], f: str = field) -> float | None:
-                rounds = sum(g.get("rounds_count") or 0 for g in group)
-                total = sum(g.get(f) or 0 for g in group)
-                return total / rounds if rounds else None
-            pool = [(r.get(field) or 0.0, r.get("rounds_count") or 0) for r in rows]
+                usable = [
+                    g for g in group
+                    if g.get(f) is not None and (g.get("rounds_count") or 0) > 0
+                ]
+                rounds = sum(g["rounds_count"] for g in usable)
+                return sum(g[f] for g in usable) / rounds if rounds else None
+            pool = [
+                (r[field], r["rounds_count"]) for r in rows
+                if r.get(field) is not None and (r.get("rounds_count") or 0) > 0
+            ]
         else:
             def half_value(group: Sequence[Mapping[str, Any]], f: str = field) -> float | None:
                 return mean([g.get(f) for g in group])

@@ -220,6 +220,29 @@ Three of these mislead at face value:
   responsibility — 358 opportunities of 1038 deaths is the player's positioning,
   323 attempts (90.2% of those) is teammates showing up, 153 succeeding is their
   aim. Cite the chain for blame and the percentage only over attempts.
+- **The two trade families are opposite directions, not one stat twice.** Per
+  team, `sum(trade_kills_succeed) == sum(traded_deaths_succeed)` on 15 of 16
+  cached lobbies — they are the two sides of the same event:
+
+  | family | the event | whose doing |
+  |---|---|---|
+  | `traded_death_*` | MY death, avenged by a teammate | teammates |
+  | `trade_kill_*` | a teammate's death, avenged by ME | the player |
+
+  So `trade_kills_success_percentage` is **the player's own stat**, not a
+  teammate-dependent one: `trade_kills_succeed ≤ total_kills` on 80/80 peer rows
+  (the numerator is a kill they got), and the rate is their own
+  succeed/attempts on 77/77 at 4dp. Teammates create the opportunity
+  (`corr(trade_kill_opportunities, teammate deaths)` = +0.46 over 80 peer rows);
+  the player
+  converts it, and the rate measures the conversion. Treating both as "what
+  teammates did" throws away the only trade number the player controls.
+- **The two rates also have different denominators**, which matters because only
+  one of them appears in the trade chain. `traded_deaths_success_percentage` runs
+  over `traded_death_attempts` (133 for cob at 28 matches, printed in the chain);
+  `trade_kills_success_percentage` runs over `trade_kill_attempts` (191, printed
+  nowhere else). Multiplying the trade-kill rate by the visible 133 gives 68
+  against a true 102.
 - **The CT/T rating gap is not real.** Paired over 100 matches: mean diff
   +0.0055, sd 0.1065, 95% CI [−0.0153, +0.0264]. Noise ~20× the signal. A
   labeled side split yields a confident fictional observation.

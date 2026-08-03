@@ -96,9 +96,10 @@ They differ in what they are allowed to cite, not just in length.
 |---|---|---|---|
 | Length | 4 observations | 3–5 sections, ~10k chars | **under 2,000 chars** |
 | Winners-only (`*`) peer rows | may cite, marked | may cite, marked | **banned** |
-| Teammate-dependent trade rates | banned as a recommendation | banned as a recommendation | **banned entirely** |
+| Traded-death rate (teammate-dependent) | banned as a recommendation | banned as a recommendation | **banned entirely** |
+| Trade kills (the player's own duel) | allowed | allowed | **banned** — its denominator is not printed there |
 | Out-of-band stat that is not a trend | may mention as one to watch | may mention as one to watch | **banned** |
-| Best/worst map | allowed with the no-band caveat | required, as a preference | **banned** |
+| Best/worst map | allowed with the no-band caveat | required, as a preference | **banned**, but the most-played maps may be named as a playtime fact |
 
 `--discord` bans more than the others because a 2,000-character message has no room
 for the caveat a number needs, and a stat quoted without its caveat is worse than a
@@ -172,12 +173,22 @@ recent form. The count and the exclusions are both printed.
   wording — "roughly 3 in 10 of these deaths" is the same violation, so it is a concept
   ban and not a token blocklist.
 - **No pooled figure over an unverified denominator.** Pooling is restricted to
-  `POOLABLE_DENOM`, whose four entries were each checked row by row against every cached
-  profile (400 match rows, 4 profiles) at the 4 decimals the API rounds its rates to.
-  Both trade rates are `succeed/attempts` — 400/400, no mismatches — so the prompt
-  states that denominator and shows the pooled value next to the chain it reconciles
-  with. A stat whose denominator cannot be reproduced that way gets the API's per-match
-  average and no pooled number at all.
+  `RATIO_DENOM`, whose entries were each checked row by row against every cached profile
+  at the 4 decimals the API rounds its rates to. Both trade rates are `succeed/attempts`
+  — 400/400 over 4 profiles, no mismatches — and counter-strafe is `good/all`, 815/815
+  over 820 rows. A stat whose denominator cannot be reproduced that way gets the API's
+  per-match average and no pooled number at all.
+
+  Pooled values are summed from the API's own integer counters, never reconstructed from
+  its published rates: those are rounded to 4 decimals, and reconstructing a numerator
+  from one printed `56.3% = 90/160` where 90/160 is 56.2%. The prompt shows that equation
+  precisely so a model that divides is handed the answer instead of a prohibition, which
+  only works if both sides agree.
+- **No zero passed off as a measurement.** A ratio whose denominator is 0 comes back from
+  the API as a real `0`, not `null`, so it cannot be caught by a null check. Every stat
+  with a denominator excludes those rows on both sides of every comparison. `spray_accuracy`
+  is the one that cannot be — the API publishes no spray-shot count — so the number of
+  such matches is stated in the prompt and the mean is labelled a floor.
 - **No Discord posting.** `--discord` writes a message that fits in one; sending it is
   yours to do. No webhook, no bot token, no network write of any kind.
 

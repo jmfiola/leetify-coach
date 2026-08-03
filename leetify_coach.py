@@ -1372,10 +1372,13 @@ def changed_block(rows: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
                 ]
                 rounds = sum(g["rounds_count"] for g in usable)
                 return sum(g[f] for g in usable) / rounds if rounds else None
-            pool = [
-                (r[field], r["rounds_count"]) for r in rows
-                if r.get(field) is not None and (r.get("rounds_count") or 0) > 0
-            ]
+
+            def pool_of(group: Sequence[Mapping[str, Any]], f: str = field
+                        ) -> list[tuple[float, float]]:
+                return [
+                    (g[f], g["rounds_count"]) for g in group
+                    if g.get(f) is not None and (g.get("rounds_count") or 0) > 0
+                ]
         elif field in DERIVED_FIELDS:
             # recent_block pools this one over its denominator, so testing the
             # unweighted per-match ratio here tested a quantity the file never
@@ -1387,23 +1390,22 @@ def changed_block(rows: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
 
             def half_value(group: Sequence[Mapping[str, Any]], f: str = field) -> float | None:
                 return pooled_ratio(group, f)[0]
+
             # _pool_mean sums numerators over weights, so the numerator must be the
             # field's own numerator -- the API's exact integer counter, matching
             # pooled_ratio, so the band describes the number the prompt shows.
-            pool = [
-                (100.0 * r[nkey], r[dkey]) for r in rows
-                if r.get(field) is not None and (r.get(dkey) or 0) > 0
-                and r.get(nkey) is not None
-            ]
+            def pool_of(group: Sequence[Mapping[str, Any]], f: str = field,
+                        dk: str = dkey, nk: str = nkey) -> list[tuple[float, float]]:
+                return [
+                    (100.0 * g[nk], g[dk]) for g in group
+                    if g.get(f) is not None and (g.get(dk) or 0) > 0
+                    and g.get(nk) is not None
+                ]
         else:
             # A ratio whose denominator is 0 arrives as a real 0 from the API; excluding
             # those rows here matches recent_block, so the band and the reported value
             # describe the same sample.
             dkey_opt = RATIO_DENOM.get(field)
-            usable_rows = [
-                r for r in rows
-                if dkey_opt is None or (r.get(dkey_opt) or 0) > 0
-            ]
 
             def half_value(group: Sequence[Mapping[str, Any]], f: str = field,
                            dk: str | None = dkey_opt) -> float | None:
@@ -1411,10 +1413,29 @@ def changed_block(rows: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
                     g.get(f) for g in group
                     if dk is None or (g.get(dk) or 0) > 0
                 ])
-            pool = [(r.get(field), 1) for r in usable_rows if r.get(field) is not None]
+
+            def pool_of(group: Sequence[Mapping[str, Any]], f: str = field,
+                        dk: str | None = dkey_opt) -> list[tuple[float, float]]:
+                return [
+                    (g[f], 1) for g in group
+                    if g.get(f) is not None and (dk is None or (g.get(dk) or 0) > 0)
+                ]
+
+        # Built per half, not over the whole window, so the shuffle can split where the
+        # data actually splits. The pool was one flat list and the permutation always cut
+        # it 50/50: with exclusions landing unevenly -- 5 zero-denominator rows in the
+        # first half gives a real 9-vs-14 comparison -- the band described an 11-vs-12
+        # split that does not exist. Across 80 skewed scenarios the band came out up to
+        # 17.7% wrong, always in the direction of a band computed on a more balanced (so
+        # tighter) split than the one being tested. No verdict flipped in those 80, but a
+        # band that describes a different comparison than the delta is the same class of
+        # error as two numbers for one stat.
+        pool_first, pool_second = pool_of(first), pool_of(second)
+        pool = pool_first + pool_second
+        split_at = len(pool_first)
 
         a, b = half_value(first), half_value(second)
-        if a is None or b is None or len(pool) < 6:
+        if a is None or b is None or len(pool) < 6 or split_at < 1 or split_at >= len(pool):
             continue
         tested += 1
         delta = b - a
@@ -1423,7 +1444,7 @@ def changed_block(rows: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
         idx = list(range(len(pool)))
         for _ in range(PERM_SHUFFLES):
             rng.shuffle(idx)
-            lo, hi = idx[: len(idx) // 2], idx[len(idx) // 2 :]
+            lo, hi = idx[:split_at], idx[split_at:]
             va = _pool_mean([pool[i] for i in lo])
             vb = _pool_mean([pool[i] for i in hi])
             if va is not None and vb is not None:

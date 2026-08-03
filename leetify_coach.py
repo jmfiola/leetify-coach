@@ -1020,7 +1020,10 @@ def aggregate(
         m["stats"][0] for m in matches
         if isinstance(m, Mapping) and m.get("stats")
     ]
-    assert_field_names(rows_for_names)
+    # Only meaningful with data to check against. On an empty cache every field is
+    # trivially "missing", and reporting that as a naming bug hides the real problem.
+    if rows_for_names:
+        assert_field_names(rows_for_names)
 
     window = build_window(profile, matches, last)
     me = str(profile.get("steam64_id") or "")

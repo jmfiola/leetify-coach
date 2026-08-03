@@ -893,6 +893,209 @@ def career_block(profile: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
+def _pool_mean(pairs: Sequence[tuple[float | None, float]]) -> float | None:
+    """Weighted mean for count fields (weight = rounds), plain mean otherwise."""
+    num_sum = sum(v for v, _w in pairs if v is not None)
+    den = sum(w for v, w in pairs if v is not None)
+    return num_sum / den if den else None
+
+
+def changed_block(rows: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    """First half vs second half, gated by a permutation band.
+
+    Permutation-testing a 15-vs-15 split of the real window gives 1 of 10 fields at
+    p<0.05 -- exactly what chance gives -- and it does not survive correction. A
+    naive trend block prints that and the model writes "your form is slipping".
+
+    Both half-means are omitted for in-band fields: shown two numbers, a model will
+    compare them regardless of any warning label.
+
+    PERM_SHUFFLES is 2000, not the spec's 200. At 200 the band for reaction_time
+    (51-58ms by seed) straddles its own delta (+54.1ms) and the verdict flips in
+    3-4 of 30 seeds. See "Spec deviations".
+    """
+    n = len(rows)
+    half = n // 2
+    if half < 3:
+        # Otherwise a 1-vs-3 comparison is emitted with the same authority as 15-vs-15.
+        return {
+            "omitted": f"window of {n} is too small to split (need 3 per half)",
+            "fields": {},
+            "bands": {},
+            "summary": None,
+        }
+
+    first, second = rows[:half], rows[half:]
+    rng = random.Random(PERM_SEED)     # fixed seed: the verdict must not depend on RNG
+    fields: dict[str, Any] = {}
+    bands: dict[str, Any] = {}
+    tested = 0
+
+    for field in COACHING_FIELDS:
+        if field in COUNT_FIELDS:
+            def half_value(group: Sequence[Mapping[str, Any]], f: str = field) -> float | None:
+                rounds = sum(g.get("rounds_count") or 0 for g in group)
+                total = sum(g.get(f) or 0 for g in group)
+                return total / rounds if rounds else None
+            pool = [(r.get(field) or 0.0, r.get("rounds_count") or 0) for r in rows]
+        else:
+            def half_value(group: Sequence[Mapping[str, Any]], f: str = field) -> float | None:
+                return mean([g.get(f) for g in group])
+            pool = [(r.get(field), 1) for r in rows if r.get(field) is not None]
+
+        a, b = half_value(first), half_value(second)
+        if a is None or b is None or len(pool) < 6:
+            continue
+        tested += 1
+        delta = b - a
+
+        deltas: list[float] = []
+        idx = list(range(len(pool)))
+        for _ in range(PERM_SHUFFLES):
+            rng.shuffle(idx)
+            lo, hi = idx[: len(idx) // 2], idx[len(idx) // 2 :]
+            va = _pool_mean([pool[i] for i in lo])
+            vb = _pool_mean([pool[i] for i in hi])
+            if va is not None and vb is not None:
+                deltas.append(abs(vb - va))
+        if not deltas:
+            continue
+        band = statistics.quantiles(deltas, n=20)[18] if len(deltas) >= 20 else max(deltas)
+        bands[field] = {"delta": delta, "band": band}
+        if abs(delta) <= band:
+            continue        # in band: both half-means omitted entirely
+
+        lower = field in LOWER_IS_BETTER
+        fields[field] = {
+            "first": round(a, 4),
+            "second": round(b, 4),
+            "delta": round(delta, 4),
+            "band": round(band, 4),
+            "pct_change": round(100.0 * delta / a, 1) if a else None,
+            "unit": unit_for(field),
+            "lower_is_better": lower,
+            # Never a bare sign: preaim +0.6 deg and kd_ratio +0.6 are opposite in
+            # meaning, and polarity is not derivable from the data.
+            "direction": "better" if (delta < 0) == lower else "worse",
+        }
+
+    # Multiple comparisons. A 95% band applied to `tested` fields is expected to
+    # throw up tested*0.05 out-of-band fields on pure chance. If the count found is
+    # no more than that ceiling, the honest read is "nothing here", not a finding --
+    # this is precisely the reasoning that dismissed the flashbang result in the
+    # hand-written analysis (16 tests, 1 hit, 0.8 expected by chance).
+    expected_by_chance = round(tested * 0.05, 1)
+    out: dict[str, Any] = {
+        "fields": fields,
+        "bands": bands,
+        "n_first": len(first),
+        "n_second": len(second),
+        "shuffles": PERM_SHUFFLES,
+        "seed": PERM_SEED,
+        "tested": tested,
+        "expected_by_chance": expected_by_chance,
+        "summary": (
+            f"{tested - len(fields)} of {tested} tracked stats are flat over this window."
+        ),
+    }
+    if fields and len(fields) <= expected_by_chance + 1:
+        out["multiple_comparisons_warning"] = (
+            f"{len(fields)} of {tested} stats fell outside the band, and testing "
+            f"{tested} stats at a 95% band throws up {expected_by_chance} by chance "
+            "alone. Treat this as a null result, not a trend: mention it only as "
+            "something to watch, never as evidence of a decline."
+        )
+    return out
+
+
+def aggregate(
+    profile: Mapping[str, Any],
+    matches: Sequence[Any],
+    lobbies: Sequence[Mapping[str, Any]],
+    last: int,
+) -> dict[str, Any]:
+    """The whole insights.json, assembled. Pure: no I/O, no network."""
+    assert_tables_total()
+    rows_for_names = [
+        m["stats"][0] for m in matches
+        if isinstance(m, Mapping) and m.get("stats")
+    ]
+    assert_field_names(rows_for_names)
+
+    window = build_window(profile, matches, last)
+    me = str(profile.get("steam64_id") or "")
+    teammates = {
+        str(t.get("steam64_id"))
+        for t in profile.get("recent_teammates") or []
+        if isinstance(t, Mapping) and t.get("steam64_id")
+    }
+
+    out: dict[str, Any] = {
+        "generated_at": iso(datetime.now(UTC)),
+        "steam64_id": me,
+        "name": profile.get("name"),
+        "privacy_mode": profile.get("privacy_mode"),
+        "window": {
+            "size": window["size"],
+            "start": window["start"],
+            "end": window["end"],
+            "requested": last,
+            "skipped": window["skipped"],
+            "excluded_non_premier": window["excluded_non_premier"],
+            "dropped_no_timestamp": window["dropped_no_timestamp"],
+        },
+        "rolling": rolling_block(profile),
+        "career": career_block(profile),
+        "rank": rank_block(profile, window),
+    }
+    if window["size"] == 0:
+        # An empty window has five independent failure points, all verified. The
+        # renderer skips absent blocks; one guard is not enough.
+        return out
+
+    out["recent"] = recent_block(window)
+    out["changed"] = changed_block(window["rows"])
+    per_map, excluded = per_map_block(window["rows"])
+    out["per_map"] = per_map
+    out["per_map_excluded"] = excluded
+    best, worst = best_worst(window["rows"])
+    out["best"] = best
+    out["worst"] = worst
+    out["peers"] = peer_benchmarks(lobbies, me, teammates)
+    return out
+
+
+def cmd_stats(args: argparse.Namespace) -> int:
+    cache_dir = Path(args.cache_dir)
+    steam64 = resolve_steam64(cache_dir, args.steam64_id)
+    profile, matches, lobbies = load_cache(cache_dir, steam64)
+    if profile.get("privacy_mode") != "public" and not matches:
+        raise CoachError(
+            f"privacy_mode is {profile.get('privacy_mode')!r} and no matches are visible"
+        )
+    data = aggregate(profile, matches, lobbies, args.last)
+    profile_path, _ = cache_paths(cache_dir, steam64)
+    data["data_fetched_at"] = iso(
+        datetime.fromtimestamp(profile_path.stat().st_mtime, UTC)
+    )
+    out_path = Path(args.out)
+    write_json_atomic(out_path, data)
+
+    if data["window"]["size"] == 0:
+        print(f"wrote {out_path}")
+        print("no matches in window", file=sys.stderr)
+        return 1
+    w = data["window"]
+    rec = data["recent"]["record"]
+    print(
+        f"wrote {out_path}: {w['size']} Premier matches "
+        f"({w['start'][:10]} -> {w['end'][:10]}), "
+        f"{rec['wins']}W-{rec['losses']}L-{rec['ties']}T, "
+        f"{w['excluded_non_premier']} Competitive excluded"
+    )
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="leetify", description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
@@ -903,6 +1106,13 @@ def build_parser() -> argparse.ArgumentParser:
     f.add_argument("--peers", type=int, default=8, help="peer lobbies to sample; 0 disables")
     f.add_argument("--force", action="store_true", help="refetch even on a cache hit")
     f.set_defaults(func=cmd_fetch)
+
+    s = sub.add_parser("stats", help="aggregate the cache into insights.json")
+    s.add_argument("--last", type=int, default=30, help="matches in the window")
+    s.add_argument("--cache-dir", default="cache")
+    s.add_argument("--out", default="insights.json")
+    s.add_argument("--steam64-id", default=None)
+    s.set_defaults(func=cmd_stats)
     return parser
 
 

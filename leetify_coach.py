@@ -2185,8 +2185,10 @@ Calibrate every recommendation to that level: assume solid mechanics and map
 knowledge, no dedicated practice routine, and 5-stack ranked play rather than
 scrimmed team CS.
 
-Write exactly 4 observations, ordered by how much rating you expect each to
-gain if acted on, largest first.
+Write exactly 4 observations. Order them by how well the data supports them —
+biggest gap against a stated benchmark first, weakest evidence last. Do NOT
+order them by expected rating gain: the size of that gain is not in this data,
+and the rule below that bans invented quantities bans it here too.
 
 Each observation has exactly three parts:
 
@@ -2284,6 +2286,11 @@ its own match count and none has a noise band, so rank them as a preference and
 say plainly that map-to-map differences over that few games are not established.
 If the table is absent, say no map has enough matches to prefer rather than
 picking one.
+End the list with one bolded line naming the single thing NOT to practise and
+what to spend that time on instead — the drill their weakest-looking number
+would wrongly suggest (a low headshot-accuracy figure invites aim_botz when the
+data says crosshair placement is already carrying them). A list of things to add
+with nothing removed does not survive contact with someone who has an hour.
 
 ## How much to trust this
 Three labelled groups: what is solid, what is plausible but unverified, and

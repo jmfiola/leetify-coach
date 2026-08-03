@@ -219,6 +219,15 @@ def poolable_denom(field: str) -> str | None:
     """
     return None if field in NOT_POOLED else RATIO_DENOM.get(field)
 
+# Stored precision. 4 was too coarse for per-round rates, which are ~0.01 and so kept
+# only 2 significant digits: storing 8/592 as 0.0135 and then letting fmt round it to 3
+# decimals printed 0.013/round where the true value is 0.014/round -- two roundings, and
+# the tie-break lost in the first one. 6 keeps every unit's fmt width (per_round 3,
+# delta 3, pct 1) below the stored width, so re-formatting cannot move a digit, while
+# still keeping insights.json readable.
+STORED_DIGITS = 6
+
+
 MIN_MAP_MATCHES   = 3
 MIN_PEER_DENOM    = 20
 MIN_PEER_LOBBIES  = 4    # spec: skip a stat if fewer than 4 lobbies contributed
@@ -634,8 +643,8 @@ def peer_benchmarks(
         # same object -- and 0th tells a model to prioritise the largest gap it sees.
         tied = sum(1 for v in peer_vals[field] if v == you)
         entry: dict[str, Any] = {
-            "you": round(you, 4),
-            "p50": round(p50, 4),
+            "you": round(you, STORED_DIGITS),
+            "p50": round(p50, STORED_DIGITS),
             "percentile": round(100.0 * (beaten + 0.5 * tied) / n_val, 1),
             "unit": unit_for(field),
             "n_lobbies": n_lob,
@@ -1025,7 +1034,7 @@ def recent_block(window: Mapping[str, Any]) -> dict[str, Any]:
         if value is None:
             dropped.append(field)      # rendered as "<label> n/a", never silently omitted
             continue
-        entry: dict[str, Any] = {"mean": round(value, 4), "n": n, "unit": unit}
+        entry: dict[str, Any] = {"mean": round(value, STORED_DIGITS), "n": n, "unit": unit}
         # This branch averages per-match ratios, which the spec pins (K/D 1.39, trade
         # kills 51.4%) while its own "rates are per round, not per match" rule points
         # the other way -- a 13-round 15/4 stomp weighs as much as a 24-round 15/21
@@ -1037,7 +1046,7 @@ def recent_block(window: Mapping[str, Any]) -> dict[str, Any]:
             pooled, den, _n = pooled_ratio(rows, field)
             if pooled is not None:
                 entry["mean_is_per_match_average"] = True
-                entry["pooled"] = round(pooled, 4)
+                entry["pooled"] = round(pooled, STORED_DIGITS)
                 entry["pooled_denominator"] = dk
                 entry["pooled_denominator_total"] = den
         if field in LOWER_IS_BETTER:
@@ -1073,7 +1082,9 @@ def recent_block(window: Mapping[str, Any]) -> dict[str, Any]:
     return out
 
 
-def _leaf(value: float | None, unit: str | None, digits: int = 4) -> dict[str, Any] | None:
+def _leaf(
+    value: float | None, unit: str | None, digits: int = STORED_DIGITS
+) -> dict[str, Any] | None:
     return None if value is None else {"value": round(value, digits), "unit": unit}
 
 
@@ -1377,10 +1388,10 @@ def changed_block(rows: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
 
         lower = field in LOWER_IS_BETTER
         fields[field] = {
-            "first": round(a, 4),
-            "second": round(b, 4),
-            "delta": round(delta, 4),
-            "band": round(band, 4),
+            "first": round(a, STORED_DIGITS),
+            "second": round(b, STORED_DIGITS),
+            "delta": round(delta, STORED_DIGITS),
+            "band": round(band, STORED_DIGITS),
             "pct_change": round(100.0 * delta / a, 1) if a else None,
             "unit": unit_for(field),
             "lower_is_better": lower,

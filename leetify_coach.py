@@ -391,10 +391,15 @@ def peer_benchmarks(
             continue
         lower = field in LOWER_IS_BETTER
         beaten = sum(1 for v in peer_vals[field] if ((v > you) if lower else (v < you)))
+        # Midrank, so ties split rather than counting fully against the player. With
+        # strict counting, a player at exactly 0 flashes/round where 7 of 52 peers are
+        # also at 0 scored "0th percentile" while your_rank_in_lobby said 8/9 in the
+        # same object -- and 0th tells a model to prioritise the largest gap it sees.
+        tied = sum(1 for v in peer_vals[field] if v == you)
         entry: dict[str, Any] = {
             "you": round(you, 4),
             "p50": round(p50, 4),
-            "percentile": round(100.0 * beaten / n_val, 1),
+            "percentile": round(100.0 * (beaten + 0.5 * tied) / n_val, 1),
             "unit": unit_for(field),
             "n_lobbies": n_lob,
             "n_peers": n_val,
@@ -866,7 +871,11 @@ def rank_block(profile: Mapping[str, Any], window: Mapping[str, Any]) -> dict[st
     if dated:
         out.update(
             {
-                "first_in_window": int(dated[0][1]),
+                # The spec calls this first_in_window, but the trajectory is over every
+                # rated Premier match in profile.recent_matches (56 games back to
+                # 2026-04-21), not the match window (28 games from 2026-07-17). The
+                # value is the spec's; only the name was wrong. `span` states the dates.
+                "first_rated": int(dated[0][1]),
                 "current": int(dated[-1][1]),
                 "peak": int(max(r for _t, r in dated)),
                 "delta": int(dated[-1][1] - dated[0][1]),

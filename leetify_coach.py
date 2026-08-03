@@ -1842,10 +1842,17 @@ def render_prompt(data: Mapping[str, Any]) -> str:
         # the +0.044-to-(-0.022) spread across these rows cannot be called a difference.
         # Unlabelled, the rows read as a ranking, and "de_cache is your worst map" is the
         # first thing written off a 4-match sample.
+        # The range is derived: cob's rows are 3-7 matches, Eric's are 5-10, and a
+        # hardcoded "3-7" would be a false statement about the table directly beneath it.
+        m_counts = [e["matches"] for e in per_map.values() if e.get("matches")]
+        span = (
+            f"{min(m_counts)}-{max(m_counts)}" if m_counts and min(m_counts) != max(m_counts)
+            else str(m_counts[0]) if m_counts else "small"
+        )
         add(
-            "(no noise band is computed per map; these are 3-7 match samples and the "
-            "spread between them is not established as a real difference. Use them to "
-            "pick where to play or practise, never as evidence a map is a weakness.)"
+            f"(no noise band is computed per map; these are {span} match samples and "
+            "the spread between them is not established as a real difference. Use them "
+            "to pick where to play or practise, never as evidence a map is a weakness.)"
         )
         thin: list[str] = []
         for map_name, e in per_map.items():

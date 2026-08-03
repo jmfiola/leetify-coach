@@ -1,0 +1,137 @@
+# leetify-coach
+
+Turns a Leetify public profile into CS2 coaching observations. It pulls a player's
+profile, match list, and a sample of their own recent lobbies from Leetify's public
+API, aggregates the matches into a labelled statistics block, and sends that block to
+`claude -p` with a prompt built to keep the model inside what the data actually
+supports. The design principle throughout is that a missing number is fine and a
+confidently wrong number is not: every stat is unit-labelled, every comparison is
+against peers from the player's own lobbies, and anything that fails a sample-size or
+noise-band guard is omitted with the reason printed rather than quietly dropped.
+
+One flat module, `httpx` as the only runtime dependency. No database, no web UI, no
+framework.
+
+## Install
+
+Requires [uv](https://docs.astral.sh/uv/) and Python 3.11+.
+
+```bash
+cd leetify-coach
+uv sync
+```
+
+`leetify insights` additionally needs the `claude` CLI on `PATH`. Each `insights` run
+costs **one nested `claude` invocation** — there is no API key and no `anthropic` SDK
+in this tool; it shells out to the CLI you are already authenticated with.
+
+## Commands
+
+### `fetch` — download and cache
+
+```bash
+uv run leetify fetch --steam64-id 76561198046464062
+uv run leetify fetch --steam64-id 76561198046464062 --peers 0      # skip lobby sampling
+uv run leetify fetch --steam64-id 76561198046464062 --force        # refetch on a cache hit
+```
+
+| Flag | Default | Meaning |
+|---|---|---|
+| `--steam64-id` | required | the player to fetch |
+| `--cache-dir` | `cache` | where the JSON lands |
+| `--peers` | `8` | how many of the player's own lobbies to sample for benchmarks; `0` disables |
+| `--force` | off | refetch even when the cache already has the file |
+
+Writes `profile_<id>.json`, `matches_<id>.json`, and one `match_<uuid>.json` per
+sampled lobby. Requests are spaced by a fixed 1s delay. Every write is atomic (`.tmp`
+plus `os.replace`), so an interrupted fetch cannot leave a half-written file that a
+later `stats` run would read as truth.
+
+### `stats` — aggregate the cache
+
+```bash
+uv run leetify stats
+uv run leetify stats --last 100 --out /tmp/i100.json
+uv run leetify stats --steam64-id 76561198331750391               # pick one of several cached profiles
+```
+
+| Flag | Default | Meaning |
+|---|---|---|
+| `--last` | `30` | matches to consider for the window |
+| `--cache-dir` | `cache` | cache to read |
+| `--out` | `insights.json` | where the aggregate goes |
+| `--steam64-id` | inferred | required once more than one profile is cached |
+
+With several profiles cached, `stats` refuses to guess and names the candidates. It
+never blends two players' caches.
+
+### `insights` — render the prompt and call `claude`
+
+```bash
+uv run leetify insights --dry-run                                  # print the prompt, no call
+uv run leetify insights                                            # 4 observations to stdout
+uv run leetify insights --report --out reports/name-COACHING.md     # long-form Markdown report
+```
+
+| Flag | Default | Meaning |
+|---|---|---|
+| `--insights` | `insights.json` | the aggregate to render |
+| `--dry-run` | off | print the prompt and exit; makes no `claude` call |
+| `--model` | CLI default | passed through to `claude --model` |
+| `--report` | off | long-form written report instead of 4 short observations |
+| `--out` | stdout | write the response here |
+
+Use `--dry-run` freely; it is the only way to inspect exactly what the model sees
+without spending a call.
+
+## Deviations from the design spec
+
+**2,000 permutation shuffles with a fixed seed, not the spec's 200.** At 200 the noise
+band for `reaction_time` lands anywhere in 51–58ms depending on the seed, which
+straddles that field's own observed delta of +54.1ms — so whether the tool reports
+"your reaction time got worse" flips in 3–4 of 30 seeds. At 2,000 the band is stable
+and the seed (`20260802`) is fixed so the same cache always yields the same verdict.
+
+**Windowing slices then filters, rather than filtering then slicing.** `--last 30`
+means "look at the 30 most recent matches, then keep the Premier ones," so the actual
+Premier window can be smaller than 30 (cob's is 28, with 2 Competitive matches
+excluded). Filtering first would silently reach further back in time to fill the
+window, mixing a stale month into what is presented as recent form. The count and the
+exclusions are both printed.
+
+## Resolved design gaps
+
+- **Gap 1 — long-form reports.** `--report` switches to `REPORT_TEMPLATE`, a sectioned
+  Markdown brief with its own hard rules, rather than the 4-observation format.
+- **Gap 2 — rank calibration.** The calibration line is derived from the data, never
+  hardcoded: a listed Premier rating, a *decayed* rating recovered from match history
+  (`ranks.premier: null` with rated games means decayed, not unranked), or no Premier
+  rating at all, in which case the prompt forbids citing a rank number.
+- **Gap 3 — honest confidence.** A `WHAT THIS DATA CAN AND CANNOT SUPPORT` block states
+  the sample counts, which stats have a peer benchmark, and which cleared the noise
+  band. Confidence claims may rest on those three things and nothing else.
+- **Gap 4 — thin peer pools.** Regular teammates are excluded from benchmarks (they are
+  the same five people every lobby), and each stat must clear a lobby count, a peer
+  value count, and where it is a ratio, a denominator floor. Stats that fail are listed
+  under `omitted` with the reason, so a missing benchmark row is never mistaken for a
+  stat nobody measured.
+
+## What this deliberately does not do
+
+- **No pagination.** One page of matches per profile, capped at what the API returns.
+- **No per-stat career history.** The API has none. The rolling block is Leetify's own
+  ~30-match window, labelled as such — calling it "career" next to a 30-match recent
+  block would ship the same matches twice.
+- **No correlations block.** Computing a correlation over ~28 matches produces a
+  coefficient the sample cannot support, and having one in context is what leads a model
+  to write "r = 0.62" in a coaching report.
+- **No `--since` flag and no history diff.** There is no stored series to diff against;
+  the noise band over a single window is the honest version of "what changed."
+- **No test suite.** Verification is a fixed sequence of commands run against a real
+  cache with pinned expected numbers (preaim 9.80°, K/D 1.39, the 1038/358/323/153
+  trade chain, and the rest). A unit test over mocked data would not have caught the
+  unit-normalization and windowing traps that this catches.
+- **No fabricated statistics.** No p-values, correlation coefficients, confidence
+  intervals, or standard deviations are computed, so none may appear in output. The
+  prompt bans them explicitly and the support block gives the model the three things it
+  is allowed to reason about instead.

@@ -1,13 +1,8 @@
-**skermit — Premier 4,879 (peak 4,999)** · 26 Premier matches, 2026-07-20 to 2026-08-01
-15 of 16 tracked stats are flat over this window, so read this as a settled baseline rather than a slide or a climb. The one movement with real size behind it is the rank itself — +1,046 elo across your last 53 rated games — and that outweighs any single-stat comparison below.
-
-**Strength:** Utility is your strongest pillar at the 71st percentile among players near your rank.
-→ Take the utility slot on every execute in the 5-stack: you throw the flash or the smoke, and you take the second contact off your own flash rather than the dry first peek into it. Spend a skill you already hold on duels that are already tilted your way instead of on coinflips, and let a teammate open the ones that aren't.
-
-**Fix 1:** Counter-strafe accuracy is 68.7% against a 76.3% peer median in your own lobbies — 33rd percentile there, and aim is your weakest pillar at the 34th.
-→ 50 counted stops a session in aim_botz: strafe, tap the opposite key to a dead stop, one shot, and nothing leaves the barrel while a movement key is still held. check: 76.3%.
-
-**Fix 2:** Preaim is 13.78° against an 11.21° peer median, lower being better, which is 33rd percentile in the same lobbies.
-→ One 10-minute deathmatch block a session, crosshair pulled back to head height and onto the next likely contact after every kill — 20 resets, counted, not vibes. check: 11.21°.
-
-_Per-match totals are all this API gives: no round timeline, no kill feed, no positions. It cannot show where in a round you died, which angles you were holding when you did, or what the other four were doing at the time — so neither gap above is established as mechanical rather than a spot you keep arriving at a beat late._
+**skermit — Premier 4,879** · 26 Premier matches, 2026-07-20 to 2026-08-01 · 15 of 16 tracked stats did not clear their noise band, so read all of this as a picture of current form rather than of movement.
+**Strength:** Utility is your strongest pillar at the 71st percentile for your rank.
+→ Next match, own the lead flash on every execute your 5-stack calls: you throw it, someone else takes the first duel behind it.
+**Fix 1:** Preaim is 12.87° against a peer median of 10.85° in your own lobbies, 32nd percentile there, and the habit behind that number is almost always a crosshair riding at waist or floor height through rotations and repeeks, so the first movement of every fight is upward instead of sideways and the duel is decided before you have finished aiming it.
+→ DM, 100 kills with one rule: after each frag the crosshair returns to head height before your feet move again. Then one solo walk of Ancient (10 of your 26 matches, so that is where the reps cash out) placing the crosshair at head level on each angle a beat before you clear it — check: under 11.5°.
+**Fix 2:** The other number sitting under the bar is counter-strafe at 69.2%, where the peers in those same lobbies average 75.7% — 33rd percentile — and that is the shot leaving the gun while you are still sliding out of the peek, which turns a reaction you already won into a miss you have to re-take.
+→ aim_botz, 200 single-bullet peeks: tap the counter-key, let the slide fully die, then fire, and any shot released while still drifting does not count toward the 200 — check: 75%.
+_Counter-strafe is the one you can audit yourself — stopped shots over total peeks, countable in a single range session — and it is also the thinner record here, one match short of the full window, while preaim is measured in all 26._

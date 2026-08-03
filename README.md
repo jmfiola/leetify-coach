@@ -71,6 +71,7 @@ never blends two players' caches.
 uv run leetify insights --dry-run                                  # print the prompt, no call
 uv run leetify insights                                            # 4 observations to stdout
 uv run leetify insights --report --out reports/name-COACHING.md     # long-form Markdown report
+uv run leetify insights --discord --out reports/name-COACHING.md    # one Discord message, <2000 chars
 ```
 
 | Flag | Default | Meaning |
@@ -79,10 +80,38 @@ uv run leetify insights --report --out reports/name-COACHING.md     # long-form 
 | `--dry-run` | off | print the prompt and exit; makes no `claude` call |
 | `--model` | CLI default | passed through to `claude --model` |
 | `--report` | off | long-form written report instead of 4 short observations |
+| `--discord` | off | one Discord message, hard-capped at 2,000 characters |
+| `--allow-empty` | off | write a no-data report instead of erroring on an empty window |
 | `--out` | stdout | write the response here |
 
 Use `--dry-run` freely; it is the only way to inspect exactly what the model sees
-without spending a call.
+without spending a call. `--discord` and `--report` are different formats and are
+mutually exclusive.
+
+### The three output formats
+
+They differ in what they are allowed to cite, not just in length.
+
+| | default | `--report` | `--discord` |
+|---|---|---|---|
+| Length | 4 observations | 3–5 sections, ~10k chars | **under 2,000 chars** |
+| Winners-only (`*`) peer rows | may cite, marked | may cite, marked | **banned** |
+| Teammate-dependent trade rates | banned as a recommendation | banned as a recommendation | **banned entirely** |
+| Out-of-band stat that is not a trend | may mention as one to watch | may mention as one to watch | **banned** |
+| Best/worst map | allowed with the no-band caveat | required, as a preference | **banned** |
+
+`--discord` bans more than the others because a 2,000-character message has no room
+for the caveat a number needs, and a stat quoted without its caveat is worse than a
+stat omitted. So the short format is restricted to the numbers that need none: an
+unmarked peer row or a pillar percentile.
+
+The limit is enforced in code, not just requested in the prompt. If the reply
+overshoots, `fit_discord` asks once for a shorter version and then drops whole
+trailing lines, printing which ones. It never slices to `text[:2000]` — the
+qualifiers live at the ends of sentences ("…though this is an upper bound", "…on
+won matches only"), so a mid-sentence cut is exactly how a hedged number becomes a
+confidently wrong one. A self-reported character count in the reply is stripped:
+every early attempt opened or closed with one.
 
 ## Deviations from the design spec
 
@@ -134,4 +163,26 @@ exclusions are both printed.
 - **No fabricated statistics.** No p-values, correlation coefficients, confidence
   intervals, or standard deviations are computed, so none may appear in output. The
   prompt bans them explicitly and the support block gives the model the three things it
-  is allowed to reason about instead.
+  is allowed to reason about instead. The ban is on the quantity rather than the
+  wording — "roughly 3 in 10 of these deaths" is the same violation — because a review
+  pass showed a token blocklist is not a concept ban.
+- **No pooled trade percentages.** `trade_kills_success_percentage` and
+  `traded_deaths_success_percentage` are Leetify's own per-match rates over a
+  denominator the API does not publish, and neither raw counter reproduces them
+  (`succeed/opportunities` and `succeed/attempts` match at best 49/100 and 62/100). So
+  the tool prints the API's average, labels it un-reconcilable with the trade chain,
+  and computes no pooled figure. Pooling is restricted to `POOLABLE_DENOM` — the two
+  ratios whose denominator is verified exact.
+- **No Discord posting.** `--discord` writes a message that fits in one; sending it is
+  yours to do. No webhook, no bot token, no network write of any kind.
+
+## Reports
+
+`reports/` holds one Discord-length read per person. Three are tool output
+(`--discord`); Spencer's and Danny's are hand-written, because Leetify 404s both
+steam64 ids and the tool cannot produce a report from no profile — those two state the
+404, list what the cached lobbies do contain, and say why four peer rows cannot support
+a coaching read.
+
+The root `COACHING.md` is hand-written from throwaway scripts and is **not** tool
+output. It is the quality bar, not a sample.

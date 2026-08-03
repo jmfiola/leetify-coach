@@ -10,6 +10,7 @@ import argparse
 import json
 import os
 import random
+import re
 import shutil
 import statistics
 import subprocess
@@ -2061,6 +2062,71 @@ Hard rules — the report is worthless if it breaks these:
 """
 
 
+DISCORD_LIMIT = 2000     # one Discord message; the API rejects 2001
+
+DISCORD_TEMPLATE = """\
+You are a CS2 coach. Below are match statistics for {calibration}.
+Assume solid mechanics and map knowledge, no dedicated practice routine, and
+5-stack ranked play rather than scrimmed team CS.
+
+Write a coaching read that fits in ONE Discord message. This is a hard technical
+limit, not a style preference: **your entire reply must be under {limit}
+characters** including markdown, or it cannot be sent. Aim for {target}.
+
+Format (Discord markdown — bold and dashes render, tables do NOT):
+
+**<name> — <rank>** · <N> Premier matches, <date range>
+**Strength:** one sentence, one stat, its benchmark.
+**Fix 1:** one sentence naming the stat, its value, its peer median.
+→ one countable action, then "check: <number to beat>".
+**Fix 2:** same shape.
+_<one closing line on what this data cannot show.>_
+
+Because there is no room here for the caveat a number needs, this format is
+restricted to the numbers that need none. This is the whole point of the short
+format — a stat cited without its caveat is worse than a stat omitted:
+
+- Cite ONLY: a peer-table row with NO `*` beside it, or a skill-pillar
+  percentile. Nothing else has a benchmark that survives being quoted alone.
+- Do NOT cite any `*` row. They compare won matches to won matches on a small
+  sample and the footnote explaining that will not fit.
+- Do NOT cite trade kills, traded-death rate, or trade attempt rates in any
+  form. They measure what TEAMMATES did, whatever the table calls them.
+- Do NOT cite anything from WHAT CHANGED if the block says the result is not an
+  established trend. "Nothing here is a trend" is the honest reading and it is
+  not worth characters.
+- Do NOT name a best or worst map. The per-map rows have no noise band and the
+  sentence saying so does not fit.
+- Never write a p-value, correlation, r value, confidence interval, standard
+  deviation, or "statistically significant". None are computed. The ban is on
+  the quantity, not the wording: "explains most of", "roughly 3 in 10", "about a
+  70% chance" are the same violation.
+- Every number you report must appear in the data block below, at the same
+  rounding. The one exception is the "check:" target, which is a goal rather
+  than a measurement — anchor it to that stat's own value or its peer median.
+- Do not use the words "improve", "work on", "focus on", or "be more aware".
+- The strength's action is a live-match instruction (which role, which duels),
+  never a drill.
+- You cannot see where they die: no round timeline, no kill feed, no
+  coordinates. Do not claim to know which angles they hold.
+- If you say the player is stable, use the data block's own count verbatim ("15
+  of 16 tracked stats are flat"). Do NOT round it up to all of them — one stat
+  being out of band and not established as a trend is not the same claim as
+  every stat being flat, and the second one is a number the block contradicts.
+- If the rank line says the rating has decayed off the profile, say "decayed"
+  when you cite the rank. Presenting it as a live rating is wrong.
+
+Output the message and nothing else: no preamble, no character count, no
+"here is your report", no horizontal rule, no closing note about the format.
+The reply is pasted straight into Discord, so anything that is not the message
+is a defect.
+
+Two fixes, not three. Under {limit} characters. Count before you answer.
+
+{data}
+"""
+
+
 def support_block(data: Mapping[str, Any]) -> str:
     """The only three things a confidence claim may rest on.
 
@@ -2256,10 +2322,95 @@ def support_block(data: Mapping[str, Any]) -> str:
     return "\n".join(lines)
 
 
-def build_full_prompt(data: Mapping[str, Any], report: bool) -> str:
-    template = REPORT_TEMPLATE if report else PROMPT_TEMPLATE
+def build_full_prompt(
+    data: Mapping[str, Any], report: bool, discord: bool = False
+) -> str:
     body = f"{support_block(data)}\n\n{render_prompt(data)}"
-    return template.format(calibration=calibration_line(data), data=body)
+    calibration = calibration_line(data)
+    if discord:
+        return DISCORD_TEMPLATE.format(
+            calibration=calibration, data=body,
+            limit=DISCORD_LIMIT, target=f"{DISCORD_LIMIT - 250}-{DISCORD_LIMIT - 50}",
+        )
+    template = REPORT_TEMPLATE if report else PROMPT_TEMPLATE
+    return template.format(calibration=calibration, data=body)
+
+
+_META_LINE = re.compile(
+    r"^\s*(?:\*|_)*\(?\s*(?:approx\.?|about|~)?\s*[\d,]{3,6}\s*characters?\b.*$",
+    re.IGNORECASE,
+)
+
+
+def strip_meta(text: str) -> str:
+    """Drop a self-reported character count or leading rule from the top and tail.
+
+    Every one of the first three real replies opened with its own character count
+    ("1747 characters — inside the limit.") or closed with one. Pasted into Discord
+    that is visible noise, and it also makes the length check wrong: the count
+    includes characters that are not part of the message. Only lines that match the
+    pattern are dropped, and only at the ends, so no coaching content can be lost.
+    """
+    lines = text.strip().split("\n")
+    while lines and (
+        not lines[0].strip()
+        or _META_LINE.match(lines[0])
+        or lines[0].strip() in ("---", "***")
+    ):
+        lines.pop(0)
+    while lines and (
+        not lines[-1].strip() or _META_LINE.match(lines[-1]) or lines[-1].strip() == "---"
+    ):
+        lines.pop()
+    while lines and not lines[0].strip():
+        lines.pop(0)
+    return "\n".join(lines)
+
+
+def fit_discord(text: str, prompt: str, model: str | None) -> str:
+    """Enforce the 2,000-character limit without ever cutting a line in half.
+
+    A model asked for "under 2000 characters" overshoots often enough that this has
+    to be checked rather than trusted. The obvious repair -- slice to text[:2000] --
+    is the one thing this tool must not do: the caveats live at the ENDS of
+    sentences ("...though this is an upper bound", "...on won matches only"), so a
+    mid-sentence cut is precisely how a hedged number becomes a confidently wrong
+    one. So: ask once for a shorter version, and if that still overshoots, drop
+    whole trailing lines and say on stderr which were dropped.
+    """
+    text = strip_meta(text)
+    if len(text) <= DISCORD_LIMIT:
+        return text
+    over = len(text) - DISCORD_LIMIT
+    print(
+        f"warning: reply was {len(text)} characters, {over} over the "
+        f"{DISCORD_LIMIT}-character Discord limit; asking for a shorter one",
+        file=sys.stderr,
+    )
+    retry = (
+        f"{prompt}\n\nYour previous reply was {len(text)} characters, {over} over the "
+        f"{DISCORD_LIMIT}-character limit. Rewrite it under {DISCORD_LIMIT - 150} "
+        "characters. Cut whole sentences, not the qualifiers inside them: a number "
+        "without its caveat is worse than no number, so drop the observation entirely "
+        "rather than keeping it unqualified. Keep the strength and both fixes."
+    )
+    second = strip_meta(run_claude(retry, model))
+    if len(second) <= DISCORD_LIMIT:
+        return second
+    # Both attempts overshot. Drop trailing LINES until it fits -- a line is a whole
+    # claim in this format, so losing one loses a claim rather than mangling it.
+    best = second if len(second) < len(text) else text
+    lines = best.split("\n")
+    while lines and len("\n".join(lines)) > DISCORD_LIMIT:
+        dropped = lines.pop()
+        if dropped.strip():
+            print(f"warning: dropped a trailing line to fit: {dropped[:60]}", file=sys.stderr)
+    if not lines:
+        raise CoachError(
+            f"claude returned {len(best)} characters twice and no prefix of it fits "
+            f"in {DISCORD_LIMIT}; not truncating mid-sentence"
+        )
+    return "\n".join(lines)
 
 
 def run_claude(prompt: str, model: str | None) -> str:
@@ -2314,7 +2465,9 @@ def cmd_insights(args: argparse.Namespace) -> int:
             "warning: window is empty; rendering a no-data report",
             file=sys.stderr,
         )
-    prompt = build_full_prompt(data, args.report)
+    if args.discord and args.report:
+        raise CoachError("--discord and --report are different formats; pass one")
+    prompt = build_full_prompt(data, args.report, args.discord)
     if len(prompt) < 200:
         # claude would return its own "Input must be provided" error for what is a
         # leetify problem.
@@ -2323,6 +2476,8 @@ def cmd_insights(args: argparse.Namespace) -> int:
         print(prompt)
         return 0
     text = run_claude(prompt, args.model)
+    if args.discord:
+        text = fit_discord(text, prompt, args.model)
     if args.out:
         Path(args.out).parent.mkdir(parents=True, exist_ok=True)
         Path(args.out).write_text(text + "\n", encoding="utf-8")
@@ -2355,6 +2510,10 @@ def build_parser() -> argparse.ArgumentParser:
     i.add_argument("--dry-run", action="store_true", help="print the prompt, do not call claude")
     i.add_argument("--model", default=None)
     i.add_argument("--report", action="store_true", help="long-form written report")
+    i.add_argument(
+        "--discord", action="store_true",
+        help=f"one Discord message, hard-capped at {DISCORD_LIMIT} characters",
+    )
     i.add_argument("--out", default=None, help="write the response here instead of stdout")
     i.add_argument(
         "--allow-empty", action="store_true",

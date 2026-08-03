@@ -1,7 +1,9 @@
 # Leetify Public API — Investigation Notes
 
-Investigated 2026-08-02 against `https://api-public.cs-prod.leetify.com`
-for Steam64 `76561198046464062` (profile name `cob`, public privacy mode).
+Investigated 2026-08-02 against `https://api-public.cs-prod.leetify.com`,
+primarily for Steam64 `76561198046464062` (profile name `cob`, public privacy
+mode). Field-level claims below were re-checked against 4 cached profiles / 400
+match rows, because two of them turned out to hold only for `cob`.
 
 Endpoint list cross-checked against the unofficial wrapper
 [muijf/leetify](https://github.com/muijf/leetify) (`src/client.rs`) — note it's
@@ -122,10 +124,16 @@ all 10. The 66 fields:
   `rounds_survived`, `rounds_survived_percentage`, `initial_team_number`,
   `steam64_id`, `name`
 
-**Dead fields — 0 for every player, always.** `shots_hit_foe_head` and
-`flash_assist` are 0 across all 100 matches *and* all 10 players in the sampled
-`/v2` lobby. Broken upstream. Never aggregate or render them; a 0 from a dead
-field reads as a real weakness.
+**`shots_hit_foe_head` is a dead field — 0 for every player, always.** 0 across
+400 match rows on 4 profiles *and* all 10 players in every sampled `/v2` lobby.
+Broken upstream. Never aggregate or render it; a 0 from a dead field reads as a
+real weakness.
+
+`flash_assist` is **not** dead, despite being 0 for all 100 of `cob`'s matches —
+it is nonzero in 35, 29 and 14 of 100 matches on the three other cached profiles.
+A field that is 0 for one player can be simply a player who does not flash for
+teammates, so "always 0" needs more than one profile behind it before the tool
+suppresses a field.
 
 **`accuracy_head` is not HS%.** It is headshot accuracy *per shot fired* (10.6%).
 HS% of kills is `total_hs_kills / total_kills` = 27.2%. Off by 2.6×, and the low
@@ -195,30 +203,26 @@ Three of these mislead at face value:
   survived, +0.44 with K/D, +0.39 with winning) but is **−0.20 with utility
   actually thrown**. So it partly measures round length, not stinginess. Render
   it with that caveat attached or it prescribes the wrong drill.
-- **`traded_deaths_success_percentage`'s denominator is opportunities, not
-  deaths.** 153/358 = 42.7% of *tradeable* deaths; 153/1038 = 14.7% of all
-  deaths. And the chain splits by who's responsible: 358 opportunities is the
-  player's positioning, 323 attempts (90.2%) is teammates showing up, 153
-  succeeding (47.4%) is teammates' aim.
+- **`traded_deaths_success_percentage`'s denominator is attempts, not deaths and
+  not opportunities.** It is `traded_deaths_succeed / traded_death_attempts`,
+  checked row by row over 400 match rows on 4 profiles at the 4 decimals the API
+  rounds to: 400/400, no mismatches. `succeed/opportunities` matches only 290/400,
+  close enough to look right on a small sample and wrong on a large one.
+  `trade_kills_success_percentage` is the mirror, also 400/400 over
+  `trade_kill_attempts`. Two things make this easy to get backwards: the rate ships
+  as a **fraction** while the counters are integers, and comparing at full float
+  precision rather than 4dp makes the correct denominator look wrong (266/400),
+  because a published `0.7143` cannot equal a true `0.714285…`.
+
+  So the percentage is not a share of the player's deaths: for `cob` at 100
+  matches, 153/323 attempts = 47.4%, against 153/358 = 42.7% of *tradeable*
+  deaths and 153/1038 = 14.7% of all deaths. The chain is what splits
+  responsibility — 358 opportunities of 1038 deaths is the player's positioning,
+  323 attempts (90.2% of those) is teammates showing up, 153 succeeding is their
+  aim. Cite the chain for blame and the percentage only over attempts.
 - **The CT/T rating gap is not real.** Paired over 100 matches: mean diff
   +0.0055, sd 0.1065, 95% CI [−0.0153, +0.0264]. Noise ~20× the signal. A
   labeled side split yields a confident fictional observation.
 
 Per-map sample sizes are very uneven (nuke 25, cache 20 → train 1, mirage 2), so
 per-map conclusions need a minimum-match threshold or they're noise.
-
-## Implications for the tool
-
-1. `fetch`: `/v3/profile` + `/v3/profile/matches` + 8 `/v2/matches/{id}` for peer
-   benchmarks. Fixed polite delay; skip on cache hit.
-2. Treat non-2xx as plain text; check for an `error` key even on HTTP 200.
-3. Normalize units on ingest, keyed **by endpoint**.
-4. Take win/loss/tie from `recent_matches[].outcome`.
-5. Slice "last ~30" client-side, sorting by `finished_at` — the array is
-   newest-first, so a naive `[:30]` gets the oldest 30.
-6. Gate per-map breakdowns on a minimum match count, Premier only.
-7. Rate-normalize count stats **per round**, not per match — `rounds_count`
-   ranges 9–30, so an unweighted per-match mean lets a 9-round blowout count as
-   much as a 30-round overtime.
-8. Assert every field name the tool reads exists in at least one cached match.
-   `None` from a typo is indistinguishable from `None` from a null.

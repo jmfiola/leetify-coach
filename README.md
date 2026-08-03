@@ -110,40 +110,45 @@ overshoots, `fit_discord` asks once for a shorter version and then drops whole
 trailing lines, printing which ones. It never slices to `text[:2000]` — the
 qualifiers live at the ends of sentences ("…though this is an upper bound", "…on
 won matches only"), so a mid-sentence cut is exactly how a hedged number becomes a
-confidently wrong one. A self-reported character count in the reply is stripped:
-every early attempt opened or closed with one.
+confidently wrong one. A self-reported character count in the reply is stripped, since
+a model asked for a length limit tends to narrate its own compliance.
 
-## Deviations from the design spec
+## Two choices worth knowing about
 
-**2,000 permutation shuffles with a fixed seed, not the spec's 200.** At 200 the noise
-band for `reaction_time` lands anywhere in 51–58ms depending on the seed, which
-straddles that field's own observed delta of +54.1ms — so whether the tool reports
-"your reaction time got worse" flips in 3–4 of 30 seeds. At 2,000 the band is stable
-and the seed (`20260802`) is fixed so the same cache always yields the same verdict.
+**The noise band uses 2,000 permutation shuffles at a fixed seed.** At 200 the band for
+`reaction_time` lands anywhere in 51–58ms depending on the seed, which straddles that
+field's own observed delta of +54.1ms — so whether the tool reports "your reaction time
+got worse" flips in 3–4 of 30 seeds. At 2,000 the band is stable, and the seed
+(`20260802`) is fixed so the same cache always yields the same verdict.
 
-**Windowing slices then filters, rather than filtering then slicing.** `--last 30`
-means "look at the 30 most recent matches, then keep the Premier ones," so the actual
-Premier window can be smaller than 30 (cob's is 28, with 2 Competitive matches
-excluded). Filtering first would silently reach further back in time to fill the
-window, mixing a stale month into what is presented as recent form. The count and the
-exclusions are both printed.
+**Windowing slices, then filters.** `--last 30` means "take the 30 most recent matches,
+then keep the Premier ones," so the actual Premier window can be smaller than 30 (cob's
+is 28, with 2 Competitive matches excluded). Filtering first would silently reach
+further back in time to fill the window, mixing a stale month into what is presented as
+recent form. The count and the exclusions are both printed.
 
-## Resolved design gaps
+## How the guards work
 
-- **Gap 1 — long-form reports.** `--report` switches to `REPORT_TEMPLATE`, a sectioned
-  Markdown brief with its own hard rules, rather than the 4-observation format.
-- **Gap 2 — rank calibration.** The calibration line is derived from the data, never
-  hardcoded: a listed Premier rating, a *decayed* rating recovered from match history
-  (`ranks.premier: null` with rated games means decayed, not unranked), or no Premier
-  rating at all, in which case the prompt forbids citing a rank number.
-- **Gap 3 — honest confidence.** A `WHAT THIS DATA CAN AND CANNOT SUPPORT` block states
-  the sample counts, which stats have a peer benchmark, and which cleared the noise
-  band. Confidence claims may rest on those three things and nothing else.
-- **Gap 4 — thin peer pools.** Regular teammates are excluded from benchmarks (they are
-  the same five people every lobby), and each stat must clear a lobby count, a peer
-  value count, and where it is a ratio, a denominator floor. Stats that fail are listed
-  under `omitted` with the reason, so a missing benchmark row is never mistaken for a
-  stat nobody measured.
+- **Rank calibration is derived, never hardcoded.** Either a listed Premier rating, a
+  *decayed* rating recovered from match history (`ranks.premier: null` alongside rated
+  games means decayed, not unranked), or no Premier rating at all — in which case the
+  prompt forbids citing a rank number.
+- **Confidence rests on three stated things.** A `WHAT THIS DATA CAN AND CANNOT SUPPORT`
+  block gives the sample counts, which stats have a peer benchmark, and which cleared
+  the noise band. Nothing else may be used to justify a confidence claim.
+- **Thin peer pools are omitted, not stretched.** Regular teammates are excluded from
+  benchmarks (they are the same five people every lobby), and each stat must clear a
+  lobby count, a peer value count, and where it is a ratio, a denominator floor. Stats
+  that fail are listed under `omitted` with the reason, so a missing benchmark row is
+  never mistaken for a stat nobody measured.
+- **Outcome-linked stats compare wins to wins on both sides.** `utility_on_death_avg`,
+  K/D, survival % and the trade rates all rise in matches you win, so filtering only the
+  peer median would relocate the distortion rather than remove it. Rows compared this
+  way are marked `*` and the smaller sample is stated.
+- **Noise band before any claim about change.** Halves of the window are compared
+  against a band from 2,000 permutations, and the count of out-of-band stats is set
+  against how many that many comparisons throws up by chance, so a null result reads as
+  a null result.
 
 ## What this deliberately does not do
 
@@ -164,15 +169,15 @@ exclusions are both printed.
   intervals, or standard deviations are computed, so none may appear in output. The
   prompt bans them explicitly and the support block gives the model the three things it
   is allowed to reason about instead. The ban is on the quantity rather than the
-  wording — "roughly 3 in 10 of these deaths" is the same violation — because a review
-  pass showed a token blocklist is not a concept ban.
-- **No pooled trade percentages.** `trade_kills_success_percentage` and
-  `traded_deaths_success_percentage` are Leetify's own per-match rates over a
-  denominator the API does not publish, and neither raw counter reproduces them
-  (`succeed/opportunities` and `succeed/attempts` match at best 49/100 and 62/100). So
-  the tool prints the API's average, labels it un-reconcilable with the trade chain,
-  and computes no pooled figure. Pooling is restricted to `POOLABLE_DENOM` — the two
-  ratios whose denominator is verified exact.
+  wording — "roughly 3 in 10 of these deaths" is the same violation, so it is a concept
+  ban and not a token blocklist.
+- **No pooled figure over an unverified denominator.** Pooling is restricted to
+  `POOLABLE_DENOM`, whose four entries were each checked row by row against every cached
+  profile (400 match rows, 4 profiles) at the 4 decimals the API rounds its rates to.
+  Both trade rates are `succeed/attempts` — 400/400, no mismatches — so the prompt
+  states that denominator and shows the pooled value next to the chain it reconciles
+  with. A stat whose denominator cannot be reproduced that way gets the API's per-match
+  average and no pooled number at all.
 - **No Discord posting.** `--discord` writes a message that fits in one; sending it is
   yours to do. No webhook, no bot token, no network write of any kind.
 

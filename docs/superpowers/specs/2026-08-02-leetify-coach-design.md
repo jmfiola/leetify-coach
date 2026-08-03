@@ -32,10 +32,10 @@ several guards below exist.
 |---|---|---|
 | 1 | `/v3/profile` `stats` is a **~30-match rolling window**, not lifetime (best fit N=30 at 1.38% error vs N=100 at 19.35%; `winrate` 0.4643 = exactly 13/28) | Sending it as "career" alongside a 30-match "recent" block ships the same matches twice under two labels |
 | 2 | `accuracy_head` is headshot accuracy **per shot** (10.6%), not HS% of kills (`total_hs_kills/total_kills` = 27.2%) | Off by 2.6×; "10.6% HS" makes a model prescribe headshot-only DM |
-| 3 | `shots_hit_foe_head` and `flash_assist` are **0 for every player, always** | A dead-field zero reads as a real weakness |
+| 3 | `shots_hit_foe_head` is **0 for every player, always** (400 rows, 4 profiles). `flash_assist` is 0 only for `cob` — it is nonzero in 35/29/14 of 100 matches on the three other profiles, so it is a real field, not a dead one | A dead-field zero reads as a real weakness; treating a live field as dead silently drops a stat |
 | 4 | Field names are inconsistently pluralized and transposed — see below | A wrong key returns `None` silently and the field vanishes |
 | 5 | CT/T rating gap is **not significant** (mean diff +0.0055, sd 0.1065, 95% CI [−0.0153, +0.0264]) | A labeled "side split" yields a confident fictional observation |
-| 6 | `traded_deaths_success_percentage`'s denominator is **opportunities, not deaths** | Overstates the trade rate 2.9× and hides the informative quantity |
+| 6 | `traded_deaths_success_percentage`'s denominator is **attempts** — not deaths, and not opportunities either (400/400 rows at the API's 4dp; `succeed/opportunities` fits only 290/400) | Read as a share of deaths it overstates the rate 2.9×; read as a share of opportunities it is close enough to pass a small-sample check and still wrong |
 | 7 | `utility_on_death_avg` **rises in matches the player wins** | Framed as "biggest weakness" it prescribes the wrong drill |
 
 ### Trap 4: the name traps, in full

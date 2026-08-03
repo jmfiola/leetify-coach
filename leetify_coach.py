@@ -1251,6 +1251,24 @@ def changed_block(rows: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
             # meaning, and polarity is not derivable from the data.
             "direction": "better" if (delta < 0) == lower else "worse",
         }
+        if field in COUNT_FIELDS:
+            # The raw counts behind a per-round rate, so a large percentage change on
+            # a tiny base cannot read as a large change in behaviour.
+            def totals(group: Sequence[Mapping[str, Any]], f: str = field) -> tuple[int, int]:
+                usable = [
+                    g for g in group
+                    if g.get(f) is not None and (g.get("rounds_count") or 0) > 0
+                ]
+                return (
+                    int(sum(g[f] for g in usable)),
+                    int(sum(g["rounds_count"] for g in usable)),
+                )
+            f_n, f_r = totals(first)
+            s_n, s_r = totals(second)
+            fields[field]["counts"] = {
+                "first": f_n, "second": s_n,
+                "first_rounds": f_r, "second_rounds": s_r,
+            }
 
     # Multiple comparisons. A 95% band applied to `tested` fields is expected to
     # throw up tested*0.05 out-of-band fields on pure chance. If the count found is
@@ -1272,11 +1290,19 @@ def changed_block(rows: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
         ),
     }
     if fields and len(fields) <= expected_by_chance + 1:
+        # "throws up 0.8 by chance alone" put a bare 0.8 among a 16 and a 95%, and
+        # 0.8 reads as a probability -- inviting "a 4-in-5 chance this is noise", a
+        # posterior nothing here computes. It is an expected COUNT OF STATS, so the
+        # unit is now attached to the number and the misreading is named.
         out["multiple_comparisons_warning"] = (
-            f"{len(fields)} of {tested} stats fell outside the band, and testing "
-            f"{tested} stats at a 95% band throws up {expected_by_chance} by chance "
-            "alone. Treat this as a null result, not a trend: mention it only as "
-            "something to watch, never as evidence of a decline."
+            f"{len(fields)} of {tested} stats fell outside the band. Testing "
+            f"{tested} stats at a 95% band is expected to throw up "
+            f"{expected_by_chance} out-of-band stats by chance alone, so finding "
+            f"{len(fields)} is what chance looks like. "
+            f"({expected_by_chance} is a count of stats, not a probability and not "
+            "a p-value; no probability that this trend is real can be computed from "
+            "this data.) Treat this as a null result, not a trend: mention it only "
+            "as something to watch, never as evidence of a decline."
         )
     return out
 
@@ -1668,13 +1694,48 @@ def render_prompt(data: Mapping[str, Any]) -> str:
         if stats:
             # Width 13, not 9: "0.224/round" is 11 chars and at 9 the you/p50 columns
             # run together as "0.000/round0.224/round" -- two numbers read as one.
+            # "you" here is a mean over the sampled LOBBIES, not the match window, and
+            # the two differ enough to look like a contradiction: flashes read
+            # 0.013/round in the window block and 0.000/round here. Without this line a
+            # model either writes "you threw zero flashbangs" (false, it was 8) or burns
+            # its budget flagging a contradiction that is really two samples.
+            add(
+                f"(the 'you' column is a mean over these {peers.get('n_lobbies', 0)} "
+                "sampled lobbies, NOT the match window above; where the two differ it "
+                "is two samples, not a contradiction)"
+            )
             add(f"{'':<22}{'you':>13}{'peer p50':>13}{'your pctile':>13}")
+            winners_only = False
             for field, e in stats.items():
+                # Outcome-linked rows compare wins to wins (see peer_benchmarks), a
+                # different and much smaller sample than the all-matches rows beside
+                # them. Marking them is the only way a percentile of 94th on 2 matches
+                # cannot be read as a percentile on all 8.
+                mark = "*" if field in OUTCOME_LINKED else ""
+                winners_only = winners_only or bool(mark)
+                # The percentile already accounts for polarity, but the two raw columns
+                # do not, and unthrown-on-death carries its "rises in matches you win"
+                # caveat 20 lines earlier in the window block and nothing here -- the
+                # row where the below-median verdict actually is.
+                note = ""
+                if e.get("lower_is_better"):
+                    note = "  (lower better)"
+                if field == "utility_on_death_avg":
+                    note += "; rises in matches you win, so this gap is partly an artifact"
                 add(
-                    f"{LABELS.get(field, field):<22}"
+                    f"{LABELS.get(field, field) + mark:<22}"
                     f"{fmt(e['you'], e['unit']):>13}"
                     f"{fmt(e['p50'], e['unit']):>13}"
                     f"{_ordinal(e['percentile']):>13}"
+                    + note
+                )
+            if winners_only:
+                won = peers.get("my_won_lobbies", 0)
+                add(
+                    f"* these stats rise in matches you win, so both sides of the "
+                    f"comparison use WON matches only: your {won} won lobby/lobbies "
+                    "against winning peers. A far smaller sample than the unmarked "
+                    "rows — do not treat these percentiles as equally well supported."
                 )
         else:
             add("(no peer stat cleared the sample-size guards — no benchmark is available)")
@@ -1722,6 +1783,17 @@ def render_prompt(data: Mapping[str, Any]) -> str:
                 f"{fmt(e['second'], e['unit'])} ({e['direction']}{pctc}, "
                 f"band +/-{fmt(e['band'], e['unit'])})"
             )
+            # A -86.8% on a per-round rate of 0.025 is 7 flashes against 1. The
+            # percentage alone reads as a collapse in behaviour; the counts are the
+            # only thing that shows the magnitude is a rounding error in absolute
+            # terms, and they are what a player can actually check.
+            if e.get("counts"):
+                c = e["counts"]
+                add(
+                    f"         (in absolute terms {c['first']} -> {c['second']} over "
+                    f"{c['first_rounds']} and {c['second_rounds']} rounds — a "
+                    "percentage change on a near-zero base is not a large change)"
+                )
         if changed.get("multiple_comparisons_warning"):
             add(f"NOTE: {changed['multiple_comparisons_warning']}")
         if not changed.get("fields"):
@@ -1761,6 +1833,8 @@ def render_prompt(data: Mapping[str, Any]) -> str:
     if best or worst:
         add("")
         add("=== BEST / WORST RECENT ===")
+        add("(scores are player-first: 11-13 is a loss. preaim and unthrown-on-death "
+            "are lower-better here as everywhere)")
         for tag, group in (("best", best), ("worst", worst)):
             for e in group:
                 ex = e.get("explaining_stats") or {}
@@ -1773,6 +1847,23 @@ def render_prompt(data: Mapping[str, Any]) -> str:
                     f"{fmt((e.get('leetify_rating') or {}).get('value'), 'delta')}  "
                     f"{e.get('round_score') or '?'}   {bits}"
                 )
+        # preaim is 10.15/10.59 in the best matches and 8.78/8.33 in the worst -- LOWER,
+        # i.e. better crosshair placement in the worst games. The (lower better) note is
+        # 46 lines up, and a model reading this block alone concludes "aim collapses in
+        # your worst games" with the sign inverted. Stated where it can be checked.
+        preaims = [
+            (tag, e["explaining_stats"]["preaim"]["value"])
+            for tag, group in (("best", best), ("worst", worst)) for e in group
+            if (e.get("explaining_stats") or {}).get("preaim")
+        ]
+        b_vals = [v for t, v in preaims if t == "best"]
+        w_vals = [v for t, v in preaims if t == "worst"]
+        if b_vals and w_vals and min(w_vals) < min(b_vals):
+            add(
+                "NOTE: preaim is LOWER (better) in the worst matches than the best "
+                "ones here. Crosshair placement did not cause these losses; do not "
+                "write that it collapsed."
+            )
     return "\n".join(out)
 
 
@@ -1807,12 +1898,20 @@ Hard rules:
   appears above.
 - Only the WHAT CHANGED block contains real trends. Do not infer a trend from
   any other number.
-- Trade success and attempt rates depend on teammates. Never base a
-  recommendation on them, and never use them as a success criterion.
+- Trade kills, traded-death rate, and trade attempt rates all measure what
+  TEAMMATES did. Never base a recommendation on them, and never use one as a
+  success criterion, whatever the table calls them.
 - You cannot see where the player dies. The API has no round timeline, no kill
-  feed, and no coordinates. You may say a benchmarked gap exists in tradeable-
-  death share; you may not claim to know which angles they hold or that they
-  over-peek.
+  feed, and no coordinates. Tradeable-death share is the only positioning signal
+  present, and only where the peer table puts it below the median; you may never
+  claim to know which angles they hold or that they over-peek.
+- Never write a p-value, a correlation coefficient, an r value, a confidence
+  interval, a standard deviation, or the phrase "statistically significant".
+  None are computed and none can be derived from this data. A count of stats
+  expected by chance is not a probability -- do not convert it into one.
+- Every number you write must appear in the data block below. Do not compute new
+  ones, do not round differently, do not extrapolate a per-match figure to a
+  season, and do not form a ratio between two of them.
 - If the data contradicts itself, say so in one line rather than picking a side.
 
 {data}
@@ -1949,11 +2048,24 @@ def support_block(data: Mapping[str, Any]) -> str:
         lines.append(f"No trend was testable: {changed['omitted']}")
     elif changed.get("fields"):
         moved = list(changed["fields"])
-        lines.append(
-            "Cleared the noise band (these are the ONLY real trends): "
-            + ", ".join(LABELS.get(f, f) for f in moved)
-            + f". Band from {changed.get('shuffles')} permutations."
-        )
+        names = ", ".join(LABELS.get(f, f) for f in moved)
+        # "these are the ONLY real trends" is a flat declarative that a hedge on the
+        # next line cannot walk back -- on precedence a model keeps the declarative and
+        # headlines the "one real trend" the very next sentence calls a null result.
+        # When the multiple-comparisons warning fires, the list must not assert.
+        if changed.get("multiple_comparisons_warning"):
+            lines.append(
+                f"Outside the noise band, but NOT established as a trend: {names}. "
+                f"Band from {changed.get('shuffles')} permutations. No stat in this "
+                "window is a confirmed trend -- see the next line before writing "
+                "anything about change over time."
+            )
+        else:
+            lines.append(
+                "Cleared the noise band (these are the ONLY real trends): "
+                + names
+                + f". Band from {changed.get('shuffles')} permutations."
+            )
         # A teammate-dependent stat can clear the band and then read as the one solid
         # finding in the window, which collides with the hard rule against grounding
         # any recommendation in trade rates. Eric's only out-of-band stat is trade

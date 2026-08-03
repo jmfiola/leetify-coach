@@ -2720,3 +2720,75 @@ No gaps found. Two spec statements are deliberately not implemented, both docume
 **2. Placeholder scan.** No "TBD", no "handle edge cases", no "similar to Task N", no reference to an undefined function. Every code step is complete code. Task 8's README and Task 11's two no-data reports are prose deliverables with their required contents enumerated rather than pre-written — that is content, not a placeholder, and the checks that follow them are concrete.
 
 **3. Type consistency.** Checked across tasks: `peer_benchmarks(lobbies, me_id, teammate_ids)` is called with exactly that signature in `aggregate`; `cache_paths` returns the 2-tuple used in both `cmd_fetch` and `load_cache`; `_leaf` returns `{"value", "unit"}` and every consumer reads `["value"]`; `recent_block` writes `"mean"` while `_leaf` writes `"value"` — the renderer reads `["mean"]` from `recent.means` and `["value"]` everywhere else, matching the spec's `{"value"|"mean", "unit"}`; `_peer_value` and `recent_block` both rate-normalize `COUNT_FIELDS` by `rounds_count`, so `you` and `p50` are the same quantity; `unit_for("traded_death_opportunity_rate")` returns `"pct"` and the field is stored as a 0–100 number in `normalize_row`, so the renderer's `%` is correct; `changed_block` returns `fields`/`bands`/`summary` and the renderer reads exactly those. `LABELS` covers every entry in `PEER_FIELDS`.
+
+---
+
+## Review findings (Task 9 Step 3)
+
+Five reviewers ran in parallel, each with one lens. Every finding below was
+reproduced or refuted by me personally before any code changed — a reviewer's
+reproduction command was never taken on trust. Ordered by lens.
+
+Column meanings: **Reproduced** is whether I made the wrong output appear myself.
+**Decision** is what shipped.
+
+### Lens: the trap table
+
+| # | Finding | Reproduced | Decision |
+|---|---|---|---|
+| T1 | `finished_at` was trusted to be an ISO string. A non-string (`null`, a number) crashed the window sort with `TypeError`; `"01-08-2026 03:12:38"` (DD-MM-YYYY, the same instant) is truthy and sortable but sorts lexically before every ISO string, so the newest match silently fell out of the window. | yes — traceback for the first, silent window corruption for the second | fix (8db1e63): `parse_ts` validates and returns the original string or `None`; unusable timestamps are dropped with a warning naming "missing, malformed, or in the future" |
+| T2 | `match["stats"][0]` was indexed without checking that `stats` is a non-empty list of mappings. A match with `"stats": []` or `"stats": null` crashed. | yes — `IndexError` / `TypeError` | fix (8db1e63): `first_stats_row` returns `None`; those matches are counted in `window.skipped` and the count is printed |
+| T3 | Per-map means were gated on the row count, not on how many rows actually had the field, so a map with 7 matches and 1 non-null ADR printed a 1-sample mean as a 7-match average. | yes | fix (77bb739): each mean carries `n_rating`/`n_adr` and the renderer prints "fewer matches than the count shown" |
+| T4 | Outcome-linked stats (survival %, K/D, traded-death rate, tradeable-death share, unthrown-on-death) filtered the **peer** side to winners but not the player's own side, comparing the player's all-matches value against winners-only medians. The smoking gun: `percentile: 41.2` sitting beside `your_rank_in_lobby: "1/9"` in one object. | yes — the two keys disagree in the shipped `insights.json` | fix (05c4c83): the win filter applies to both operands; rows are marked `*`, the footnote names the won-lobby count, and the row is omitted entirely below `MIN_MY_WON_LOBBIES = 2` |
+| T5 | Round scores were rendered from the raw team fields, so a 13-11 win printed as 11-13. | yes | fix (05c4c83): `round_score` orients on `initial_team_number` and returns `None` when orientation is unrecoverable |
+| T6 | The support block asserted "dead fields (always 0 for every player): shots_hit_foe_head, flash_assist". True for the profile the tool was built against; `flash_assist` is nonzero in 29/100 of Eric's matches, 14/100 of Ben's, 35/100 of Taylan's. A false premise in the block every confidence claim is grounded in. | yes — counted across all cached profiles | fix (05c4c83): counted per profile in `aggregate` and rendered adaptively ("0 in all 28 matches" vs "nonzero in 8 of 22 matches") |
+| T7 | Rate fields whose per-match value is a ratio were averaged per match only; a short blowout counted as much as a long loss, and the printed deaths total let a model derive a kills figure 56 short of the truth. | yes — 487/1.39 = 350 vs 406 deaths printed | fix (a84476c): `POOLABLE_DENOM` pools over a **verified** denominator (only `kd_ratio` and `rounds_survived_percentage` qualify) and both values are printed with instructions to cite one |
+| T8 | Leetify sends `0` rather than omitting a stat it did not compute, so fake zeros entered means. | yes | fix (a84476c): excluded where the companion counter proves the zero is not real |
+| T9 | `rolling_block` would read a renamed rolling field as `None` and silently omit the entry block. | **latent, not shipping** — `rolling_block` never reads `flashbang_thrown`, the only field the rename table covers | dismissed as a live bug; `check_rolling_names` added anyway (f996674) so a future rename prints which field vanished instead of silently dropping the block |
+
+### Lens: failure modes
+
+| # | Finding | Reproduced | Decision |
+|---|---|---|---|
+| F1–F3 | Malformed-cache crashes (see T1, T2). | yes, all six mutated caches | fixed; all six now exit 0 with a warning |
+| F4 | See T4 — the same defect found independently from the failure lens. | yes | fixed |
+| F7 | A `finished_at` in the future sorted to the top of the window. | yes | fix (8db1e63): rejected by `parse_ts` |
+| F8 | A window of matches all missing `stats` produced an empty-window traceback rather than the no-data path. | yes | fix (f996674): `--allow-empty` reaches the `NO MATCH DATA` branch |
+| F11 | `insights` printed a generic error for a missing insights file. | yes | fix (f996674): insights-specific messages |
+
+### Lens: prompt integrity
+
+Read as the model would read it. All 18 findings; the numbers a model would
+write are the failure output.
+
+| # | Finding | Reproduced | Decision |
+|---|---|---|---|
+| P2 | A **hard rule** licensed "a benchmarked gap exists in tradeable-death share" for a stat the peer table puts at the 59th percentile — above the median. A false premise inside the ruleset. | yes, in the rendered prompt | fix (e2f2a23): conditioned — "only where the peer table puts it below the median" |
+| P3 | The short template had none of the report template's anti-fabrication rules, so a fabricated p-value broke no rule. | yes | fix (e2f2a23): the ban plus "every number you write must appear in the data block" added |
+| P1 | A bare `0.8` between a `16` and a `95%` reads as a probability. | yes | fix (e2f2a23): unit-labelled as a count of stats, explicitly not a probability or p-value |
+| P15 | "Cleared the noise band (these are the ONLY real trends)" asserted flatly one line above the hedge calling the same result null. | yes | fix (e2f2a23): becomes "Outside the noise band, but NOT established as a trend" when the multiple-comparisons warning fires |
+| P6/P7 | The peer "you" column is a different sample from the match window (flashes 0.000/round vs 0.013/round) and five rows are winners-only; neither was stated. | yes | fix (e2f2a23): sample disclaimer plus `*` marks and a footnote |
+| P8/P13 | Polarity was missing from the peer table and from BEST/WORST — where preaim is *better* in the worst matches, inverting the obvious reading. | yes | fix (e2f2a23): `(lower better)` in the table, a player-first scoreline note, and a data-driven NOTE when the inversion is present |
+| P5 | `-86.8%` on flashes had no absolute counts. | yes | fix (e2f2a23): "in absolute terms 7 -> 1 over 284 and 308 rounds" |
+| P10 | The STRENGTH requirement was unsatisfiable three ways: the strength must come from the pillars, no pillar has a peer-table row, yet WHAT demanded a peer benchmark and DO demanded practice for stats the same block forbids practising. | yes — no resolution existed that broke no rule | fix (edd70d3): the pillar percentile is named as its own benchmark, and the strength's action is a live-match instruction, not a drill |
+| P4 | R21 (name a success criterion) and R54 (every number must appear in the data block) are mutually unsatisfiable — a target is necessarily a new number. | yes | fix (edd70d3): carved out as a target rather than a measurement, anchored to the stat's own value or peer median |
+| P11 | WHY mandated "a concrete round situation" the same prompt says is unknowable. | yes | fix (edd70d3): asks for the likely mechanism, hedged |
+| P14 | A map recommendation was mandated from 3–7 match samples with no band. | yes | fix (edd70d3): per-map block states no band is computed; the template ranks maps as a preference and says the differences are not established |
+| P16 | `CT aggression 37.6%` is `ct_opening_aggression_success_rate` — a success rate rendered as a frequency, which invites "you are too passive". | yes — the API field name proves it | fix (edd70d3): relabelled "opening-aggression success rate" with a note that nothing here measures how often the actions were taken |
+| P17 | Pillar rating deltas had no scale anchor, so `opening +0.009` read as above average. | yes | fix (edd70d3): anchored to the noise band this window measured (±0.034), which it is inside |
+| P18 | The fabrication ban listed tokens, not quantities: "roughly 3 in 10 of these deaths" broke no rule as written. | yes | fix (edd70d3): the ban now covers the quantity however phrased, with examples |
+| P9/P12 | Trade rates were labelled as the player's own. | yes | fix (earlier): the chain is split into YOUR positioning vs THEIR duels, and both Leetify percentages are labelled un-reconcilable |
+
+### Lens: adversarial numeric check
+
+| # | Finding | Reproduced | Decision |
+|---|---|---|---|
+| N1 | Pooled trade-kill percentage (53.01%) disagreed with the raw counters (47.66%). | yes — and investigating showed **both** were wrong: the API's percentage fields are `succeed/attempts`, and neither counter reproduces them consistently (49/100 and 62/100 match at best) | fix (a84476c): pooling restricted to `POOLABLE_DENOM`, the two verified-exact ratios. The trade percentages are **deliberately not pooled** — their true denominator is unknown and any pooled figure would be invented. Labelled "do not recompute or reconcile" |
+| N2 | `traded_death_opportunity_rate` half-window means appeared inconsistent with the whole-window value. | **no — my own check was wrong.** It excluded 0-opportunity rows, which are real zeros for that rate. Corrected filter gives 36.7568 → 34.8416, delta −1.9151, matching the code and the reviewer's independent figure exactly | dismissed; no code change |
+| N3 | All other recomputed quantities (means, trade chain, hs_pct, per-map counts, rank delta, peer medians) agree to the 4th decimal. | n/a | no change |
+
+### Dismissed, with reasons
+
+- **T9** — real defect, not a live one: `rolling_block` never reads any field in the rename table. A guard was added rather than a fix, so a future rename cannot regress silently.
+- **N2** — my verification filter was wrong, not the code. Documented above because the wrong number was mine.
+- **Pooled trade percentages** — cannot be computed honestly. The API does not publish the denominator and no counter reproduces the published rate, so the tool omits the pooled figure instead of inventing one. This is the "never emit a confidently wrong number" rule choosing omission.

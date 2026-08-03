@@ -1,7 +1,9 @@
 # Leetify Public API — Investigation Notes
 
-Investigated 2026-08-02 against `https://api-public.cs-prod.leetify.com`
-for Steam64 `76561198046464062` (profile name `cob`, public privacy mode).
+Investigated 2026-08-02 against `https://api-public.cs-prod.leetify.com`,
+primarily for Steam64 `76561198046464062` (profile name `cob`, public privacy
+mode). Field-level claims below were re-checked against 4 cached profiles / 400
+match rows, because two of them turned out to hold only for `cob`.
 
 Endpoint list cross-checked against the unofficial wrapper
 [muijf/leetify](https://github.com/muijf/leetify) (`src/client.rs`) — note it's
@@ -117,15 +119,24 @@ all 10. The 66 fields:
 - **Trading**: `trade_kill_opportunities`, `trade_kill_attempts`,
   `trade_kills_succeed`, `trade_kill_attempts_percentage`,
   `trade_kills_success_percentage`, `trade_kill_opportunities_per_round`, and
-  the five mirrored `traded_death_*` fields
+  the six mirrored `traded_death*` fields (`traded_death_attempts`,
+  `traded_death_attempts_percentage`, `traded_death_opportunities`,
+  `traded_deaths_opportunities_per_round`, `traded_deaths_succeed`,
+  `traded_deaths_success_percentage` — note the singular/plural split)
 - **Survival/context**: `rounds_count`, `rounds_won`, `rounds_lost`,
   `rounds_survived`, `rounds_survived_percentage`, `initial_team_number`,
   `steam64_id`, `name`
 
-**Dead fields — 0 for every player, always.** `shots_hit_foe_head` and
-`flash_assist` are 0 across all 100 matches *and* all 10 players in the sampled
-`/v2` lobby. Broken upstream. Never aggregate or render them; a 0 from a dead
-field reads as a real weakness.
+**`shots_hit_foe_head` is a dead field — 0 for every player, always.** 0 across
+400 match rows on 4 profiles *and* all 10 players in every sampled `/v2` lobby.
+Broken upstream. Never aggregate or render it; a 0 from a dead field reads as a
+real weakness.
+
+`flash_assist` is **not** dead, despite being 0 for all 100 of `cob`'s matches —
+it is nonzero in 35, 29 and 14 of 100 matches on the three other cached profiles.
+A field that is 0 for one player can be simply a player who does not flash for
+teammates, so "always 0" needs more than one profile behind it before the tool
+suppresses a field.
 
 **`accuracy_head` is not HS%.** It is headshot accuracy *per shot fired* (10.6%).
 HS% of kills is `total_hs_kills / total_kills` = 27.2%. Off by 2.6×, and the low
@@ -156,8 +167,13 @@ Competitive, and `de_vertigo`'s 7 are 100% Competitive. Filter to `rank_type == 
 
 **`recent_matches[].rank` holds the elo trajectory** — 8231 → 12262 over 56
 rated Premier games, peak 13843. The 17 Premier matches with `rank: 0`
-(placement/unrated) must be excluded or the delta is nonsense. This is the only
-trend in the dataset with a real effect size.
+(placement/unrated) must be excluded or the delta is nonsense. This is the
+largest movement in the dataset — and the widest: it spans 2026-04-21 →
+2026-08-01, while the stats window is the last two weeks. Inside that window the
+same player is **−464 over 21 rated games**, and Eric is −120 over 26 against a
+long-run +1,046. So "+4,031, trust it over any per-stat comparison" points at a
+climb that mostly predates every stat it is quoted beside. Both figures are real;
+they answer different questions and have to be printed together.
 
 **No opening-duel or clutch data per match.** Those exist only in the
 `/v3/profile` rolling block. Per-match trading data is the closest proxy.
@@ -171,7 +187,12 @@ real (15:15 overtime draws), so don't assume binary.
 
 ## Fields worth using for coaching
 
-Sanity-checked aggregates over my 100 matches:
+Sanity-checked aggregates over my 100 matches — every figure below is a per-match
+mean over those matches, **not** a value copied from the `/v3/profile` rolling
+block. Three rows here were originally the rolling values (spray 39.8,
+counter-strafe 86.9, trade kills 51.7 against the 44.1 / 88.0 / 50.6 the matches
+actually give), which is the same endpoint-mixing trap the unit table above warns
+about — landing in the very table meant to be ground truth.
 
 | Signal | My value | Why it's useful |
 |---|---|---|
@@ -179,11 +200,11 @@ Sanity-checked aggregates over my 100 matches:
 | `preaim` | avg 10.36° | Crosshair placement; lower is better |
 | `reaction_time` | avg 647 ms | Compare to lobby peers, not a fixed benchmark |
 | `accuracy_head` | 10.6% per shot | Aim consistency (HS% of kills is 27.2%, separate stat) |
-| `spray_accuracy`, `counter_strafing_shots_good_ratio` | 39.8 / 86.9 | Specific mechanical drills |
+| `spray_accuracy`, `counter_strafing_shots_good_ratio` | 44.1 / 88.0 | Specific mechanical drills |
 | `flashbang_thrown` | 39 in 1520 Premier rounds | Barely flashes; 5 enemies blinded vs 14 teammates |
 | `utility_on_death_avg` | avg 349 | Matches the `utility` rating of 12.26/100, but see below |
 | `traded_death_opportunities` | 358 of 1038 deaths | The one trade figure the player controls |
-| `trade_kills_success_percentage` | 51.7 | Teamplay positioning |
+| `trade_kills_success_percentage` | 50.6 | The player's own duel off a teammate's death |
 | `rounds_survived_percentage` | — | Over/under-aggression signal (r=+0.84 with K/D — same axis) |
 | `multi3k`–`multi5k` | 1 total 5k | Impact rounds |
 | per-map `leetify_rating` | — | Map pick/ban guidance |
@@ -195,30 +216,50 @@ Three of these mislead at face value:
   survived, +0.44 with K/D, +0.39 with winning) but is **−0.20 with utility
   actually thrown**. So it partly measures round length, not stinginess. Render
   it with that caveat attached or it prescribes the wrong drill.
-- **`traded_deaths_success_percentage`'s denominator is opportunities, not
-  deaths.** 153/358 = 42.7% of *tradeable* deaths; 153/1038 = 14.7% of all
-  deaths. And the chain splits by who's responsible: 358 opportunities is the
-  player's positioning, 323 attempts (90.2%) is teammates showing up, 153
-  succeeding (47.4%) is teammates' aim.
+- **`traded_deaths_success_percentage`'s denominator is attempts, not deaths and
+  not opportunities.** It is `traded_deaths_succeed / traded_death_attempts`,
+  checked row by row over 400 match rows on 4 profiles at the 4 decimals the API
+  rounds to: 400/400, no mismatches. `succeed/opportunities` matches only 290/400,
+  close enough to look right on a small sample and wrong on a large one.
+  `trade_kills_success_percentage` is the mirror, also 400/400 over
+  `trade_kill_attempts`. Two things make this easy to get backwards: the rate ships
+  as a **fraction** while the counters are integers, and comparing at full float
+  precision rather than 4dp makes the correct denominator look wrong (266/400),
+  because a published `0.7143` cannot equal a true `0.714285…`.
+
+  So the percentage is not a share of the player's deaths: for `cob` at 100
+  matches, 153/323 attempts = 47.4%, against 153/358 = 42.7% of *tradeable*
+  deaths and 153/1038 = 14.7% of all deaths. The chain is what splits
+  responsibility — 358 opportunities of 1038 deaths is the player's positioning,
+  323 attempts (90.2% of those) is teammates showing up, 153 succeeding is their
+  aim. Cite the chain for blame and the percentage only over attempts.
+- **The two trade families are opposite directions, not one stat twice.** Per
+  team, `sum(trade_kills_succeed) == sum(traded_deaths_succeed)` on 15 of 16
+  cached lobbies — they are the two sides of the same event:
+
+  | family | the event | whose doing |
+  |---|---|---|
+  | `traded_death_*` | MY death, avenged by a teammate | teammates |
+  | `trade_kill_*` | a teammate's death, avenged by ME | the player |
+
+  So `trade_kills_success_percentage` is **the player's own stat**, not a
+  teammate-dependent one: `trade_kills_succeed ≤ total_kills` on 80/80 peer rows
+  (the numerator is a kill they got), and the rate is their own
+  succeed/attempts on 77/77 at 4dp. Teammates create the opportunity
+  (`corr(trade_kill_opportunities, teammate deaths)` = +0.46 over 80 peer rows);
+  the player
+  converts it, and the rate measures the conversion. Treating both as "what
+  teammates did" throws away the only trade number the player controls.
+- **The two rates also have different denominators**, which matters because only
+  one of them appears in the trade chain. `traded_deaths_success_percentage` runs
+  over `traded_death_attempts` (133 for cob at 28 matches, printed in the chain);
+  `trade_kills_success_percentage` runs over `trade_kill_attempts` (191). Multiplying
+  the trade-kill rate by the visible 133 gives 68 against a true 102, which is why
+  the prompt now prints both denominators explicitly (`trade kills 53.4% = 102/191`)
+  rather than leaving 191 to be inferred from the only count on screen.
 - **The CT/T rating gap is not real.** Paired over 100 matches: mean diff
   +0.0055, sd 0.1065, 95% CI [−0.0153, +0.0264]. Noise ~20× the signal. A
   labeled side split yields a confident fictional observation.
 
 Per-map sample sizes are very uneven (nuke 25, cache 20 → train 1, mirage 2), so
 per-map conclusions need a minimum-match threshold or they're noise.
-
-## Implications for the tool
-
-1. `fetch`: `/v3/profile` + `/v3/profile/matches` + 8 `/v2/matches/{id}` for peer
-   benchmarks. Fixed polite delay; skip on cache hit.
-2. Treat non-2xx as plain text; check for an `error` key even on HTTP 200.
-3. Normalize units on ingest, keyed **by endpoint**.
-4. Take win/loss/tie from `recent_matches[].outcome`.
-5. Slice "last ~30" client-side, sorting by `finished_at` — the array is
-   newest-first, so a naive `[:30]` gets the oldest 30.
-6. Gate per-map breakdowns on a minimum match count, Premier only.
-7. Rate-normalize count stats **per round**, not per match — `rounds_count`
-   ranges 9–30, so an unweighted per-match mean lets a 9-round blowout count as
-   much as a 30-round overtime.
-8. Assert every field name the tool reads exists in at least one cached match.
-   `None` from a typo is indistinguishable from `None` from a null.

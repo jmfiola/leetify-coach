@@ -1,0 +1,8 @@
+**Peach — Premier 13,608 (peak 14,999)** · 21 Premier matches, 2026-07-22 to 2026-07-29 · the +8,046 elo across your last 64 rated games is where you have got to, the window itself reads -1,391 over 21 rated games, and 14 of 16 tracked stats did not clear their noise band inside it.
+**Strength:** You throw 1.024 flashes/round where the median in your own lobbies is 0.241/round — the 100th percentile, and nothing else in your numbers is close to that.
+→ Next round, claim the execute flash outright: you pop it on the call and the first body through the door is someone else's.
+**Fix 1:** HE sits at 0.091/round against a peer median of 0.372/round, the 8th percentile, with molotovs close behind at 0.050/round against 0.261/round and the 14th — that pattern reads like grenade money held back for next round's rifle instead of spent on a stack spot you already know is occupied.
+→ In your next 5 matches throw one HE in every full-buy round before first contact, roughly 60 nades, mostly on Ancient since that is where 9 of these 21 matches were played — check: 0.20/round.
+**Fix 2:** Head accuracy tells the other half: 9.0% where the same lobbies sit at 14.4%, the 22nd percentile, with your aim pillar at the 44th — the signature of a crosshair that climbs to head height after a body appears rather than already resting there.
+→ 3 x 10 minutes of headshot-only deathmatch before you queue, then one solo walk of Ancient's T routes holding the crosshair at head level through every common angle — check: 12.0%.
+_Fix 1 is a plain count you can verify yourself, HEs thrown divided by rounds played, tallied straight off your own buys. Fix 2's 9.0% is a mean over the 11 sampled lobbies rather than all 21 matches, so it rests on the thinner sample._

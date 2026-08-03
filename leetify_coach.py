@@ -109,21 +109,29 @@ RATIO_DENOM = {
     "kd_ratio":                          "total_deaths",
     "rounds_survived_percentage":        "rounds_count",
     "traded_death_opportunity_rate":     "total_deaths",
-    "traded_deaths_success_percentage":  "traded_death_opportunities",
-    "trade_kills_success_percentage":    "trade_kill_opportunities",
+    "traded_deaths_success_percentage":  "traded_death_attempts",
+    "trade_kills_success_percentage":    "trade_kill_attempts",
 }
 
 # Ratio stats whose per-match value provably equals numerator/denominator, so a
-# pooled figure is arithmetic rather than a guess. Verified row by row against the
-# cache: kd_ratio == total_kills/total_deaths and rounds_survived_percentage ==
-# rounds_survived/rounds_count in all 100 matches (to the 2 and 4 dp the API rounds
-# to). The two trade percentages are NOT here on purpose: neither
-# succeed/opportunities nor succeed/attempts reproduces them (49/100 and 62/100
-# match at best), so their true denominator is unknown and any pooled number built
-# on one would be invented -- exactly the "confidently wrong number" the tool omits.
+# pooled figure is arithmetic rather than a guess. Each was checked row by row over
+# every cached profile (4 distinct profiles, 400 match rows), comparing at the 4
+# decimals the API rounds its rates to:
+#   kd_ratio                         == total_kills/total_deaths
+#   rounds_survived_percentage       == rounds_survived/rounds_count
+#   traded_deaths_success_percentage == traded_deaths_succeed/traded_death_attempts
+#   trade_kills_success_percentage   == trade_kills_succeed/trade_kill_attempts
+# Both trade rates: 400/400, zero mismatches (398 and 388 exact, plus 2 and 12 rows
+# where attempts == 0 and the API reports the rate as 0 rather than null).
+# The denominator is ATTEMPTS, not opportunities -- succeed/opportunities matches only
+# 290/400 and 256/400, so the two are easy to confuse on a small sample. Comparing at
+# full float precision instead of 4dp also makes attempts look wrong (266/400), which
+# is what a rounded 0.7143 against a true 0.714285... looks like.
 POOLABLE_DENOM = {
-    "kd_ratio":                   "total_deaths",
-    "rounds_survived_percentage": "rounds_count",
+    "kd_ratio":                          "total_deaths",
+    "rounds_survived_percentage":        "rounds_count",
+    "traded_deaths_success_percentage":  "traded_death_attempts",
+    "trade_kills_success_percentage":    "trade_kill_attempts",
 }
 
 MIN_MAP_MATCHES   = 3
@@ -1649,20 +1657,32 @@ def render_prompt(data: Mapping[str, Any]) -> str:
                 f"{o_:,}, attempted {a_:,}, won {s_:,}); no trade rate can be computed "
                 "from it. Say nothing about trading or positioning."
             )
-        # Both trade percentages are Leetify-computed and neither reproduces from the
-        # raw counters above (see POOLABLE_DENOM), so they must be labelled as the
-        # API's own per-match averages. Without this, "traded-death rate 47.0%" in the
-        # peer table and "won 66 (45.5%)" in the chain read as one number contradicting
-        # itself, and neither can be reconciled with 66/145 or 66/133 by hand.
+        # Both trade percentages are succeed/attempts (verified exact on every cached
+        # row -- see POOLABLE_DENOM), so the denominator IS the chain's "attempted"
+        # count, not its "tradeable" count. Without saying which, "traded-death rate
+        # 47.0%" here and "won 66 (45.5%)" in the chain read as one number
+        # contradicting itself, when they are a per-match average and a pooled share
+        # of two different denominators.
         add(
             f"         trade kills {g('trade_kills_success_percentage')}   "
             f"traded-death rate {g('traded_deaths_success_percentage')}"
         )
-        add(
-            "         (both are Leetify's own per-match rates averaged over the "
-            "window, on a denominator the API does not publish. They will not equal "
-            "the chain percentages above; do not recompute or reconcile them.)"
+        td = m.get("traded_deaths_success_percentage") or {}
+        note = (
+            "         (both are per-match averages of a rate whose denominator is "
+            "trades ATTEMPTED, not deaths and not tradeable deaths."
         )
+        if td.get("pooled") is not None and s_ and a_:
+            # The chain prints won/tradeable; this rate is won/attempted. Pooled, it is
+            # exactly the chain's own succeed/attempts, so a model that divides can be
+            # shown the answer instead of being told not to divide.
+            note += (
+                f" Pooled over the window the traded-death rate is "
+                f"{fmt(td['pooled'], td['unit'])} = {s_:,}/{a_:,}, the chain's won "
+                "over attempted; the average above differs because each match counts "
+                "once regardless of length."
+            )
+        add(note + ")")
         op = rolling.get("opening") or {}
         if any(op.values()):
             add(

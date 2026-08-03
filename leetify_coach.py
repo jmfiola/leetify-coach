@@ -112,6 +112,19 @@ RATIO_DENOM = {
     "trade_kills_success_percentage":    "trade_kill_opportunities",
 }
 
+# Ratio stats whose per-match value provably equals numerator/denominator, so a
+# pooled figure is arithmetic rather than a guess. Verified row by row against the
+# cache: kd_ratio == total_kills/total_deaths and rounds_survived_percentage ==
+# rounds_survived/rounds_count in all 100 matches (to the 2 and 4 dp the API rounds
+# to). The two trade percentages are NOT here on purpose: neither
+# succeed/opportunities nor succeed/attempts reproduces them (49/100 and 62/100
+# match at best), so their true denominator is unknown and any pooled number built
+# on one would be invented -- exactly the "confidently wrong number" the tool omits.
+POOLABLE_DENOM = {
+    "kd_ratio":                   "total_deaths",
+    "rounds_survived_percentage": "rounds_count",
+}
+
 MIN_MAP_MATCHES   = 3
 MIN_PEER_DENOM    = 20
 MIN_PEER_LOBBIES  = 4    # spec: skip a stat if fewer than 4 lobbies contributed
@@ -839,13 +852,38 @@ def recent_block(window: Mapping[str, Any]) -> dict[str, Any]:
             value = 100.0 * sum(r[field] / 100.0 * r[dkey] for r in usable) / den if den else None
             n = len(usable)
         else:
-            vals = [r.get(field) for r in rows]
+            # An undefined per-match ratio arrives from the API as a real 0, and num()'s
+            # "never a fake zero" rule cannot catch it because the API supplied the zero.
+            # One of cob's 28 matches has 0 traded_death_opportunities and reports
+            # traded_deaths_success_percentage: 0, dragging the mean 45.30 <- 46.98.
+            dkey = RATIO_DENOM.get(field)
+            vals = [
+                r.get(field) for r in rows
+                if dkey is None or (r.get(dkey) or 0) > 0
+            ]
             value = mean(vals)
             n = sum(1 for v in vals if v is not None)
         if value is None:
             dropped.append(field)      # rendered as "<label> n/a", never silently omitted
             continue
         entry: dict[str, Any] = {"mean": round(value, 4), "n": n, "unit": unit}
+        # This branch averages per-match ratios, which the spec pins (K/D 1.39, trade
+        # kills 51.4%) while its own "rates are per round, not per match" rule points
+        # the other way -- a 13-round 15/4 stomp weighs as much as a 24-round 15/21
+        # loss. The spec's pinned values are authoritative, so they ship; the pooled
+        # figure ships alongside so the two cannot be confused, and the renderer states
+        # which is which. Pooling silently instead would contradict verification step 2.
+        if field in POOLABLE_DENOM:
+            dk = POOLABLE_DENOM[field]
+            usable = [r for r in rows if r.get(field) is not None and (r.get(dk) or 0) > 0]
+            den = sum(r[dk] for r in usable)
+            if den:
+                scale = 1.0 if unit is None else 100.0
+                pooled = scale * sum(r[field] / scale * r[dk] for r in usable) / den
+                entry["mean_is_per_match_average"] = True
+                entry["pooled"] = round(pooled, 4)
+                entry["pooled_denominator"] = dk
+                entry["pooled_denominator_total"] = int(den)
         if field in LOWER_IS_BETTER:
             entry["lower_is_better"] = True
         if field in PLAYER_CONTROLLED:
@@ -1114,10 +1152,48 @@ def changed_block(rows: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
                 (r[field], r["rounds_count"]) for r in rows
                 if r.get(field) is not None and (r.get("rounds_count") or 0) > 0
             ]
+        elif field in DERIVED_FIELDS:
+            # recent_block pools this one over its denominator, so testing the
+            # unweighted per-match ratio here tested a quantity the file never
+            # reports: halves 36.75 -> 35.81 (delta -0.94) against the pooled
+            # 36.76 -> 34.84 (delta -1.92), twice the magnitude. The band has to
+            # be computed on the number the prompt actually shows.
+            dkey = RATIO_DENOM[field]
+
+            def half_value(group: Sequence[Mapping[str, Any]], f: str = field,
+                           dk: str = dkey) -> float | None:
+                usable = [
+                    g for g in group
+                    if g.get(f) is not None and (g.get(dk) or 0) > 0
+                ]
+                den = sum(g[dk] for g in usable)
+                return (
+                    100.0 * sum(g[f] / 100.0 * g[dk] for g in usable) / den
+                    if den else None
+                )
+            # _pool_mean sums numerators over weights, so the numerator must be the
+            # field's own numerator (rate/100 * denominator), not the rate.
+            pool = [
+                (r[field] / 100.0 * r[dkey] * 100.0, r[dkey]) for r in rows
+                if r.get(field) is not None and (r.get(dkey) or 0) > 0
+            ]
         else:
-            def half_value(group: Sequence[Mapping[str, Any]], f: str = field) -> float | None:
-                return mean([g.get(f) for g in group])
-            pool = [(r.get(field), 1) for r in rows if r.get(field) is not None]
+            # A ratio whose denominator is 0 arrives as a real 0 from the API; excluding
+            # those rows here matches recent_block, so the band and the reported value
+            # describe the same sample.
+            dkey_opt = RATIO_DENOM.get(field)
+            usable_rows = [
+                r for r in rows
+                if dkey_opt is None or (r.get(dkey_opt) or 0) > 0
+            ]
+
+            def half_value(group: Sequence[Mapping[str, Any]], f: str = field,
+                           dk: str | None = dkey_opt) -> float | None:
+                return mean([
+                    g.get(f) for g in group
+                    if dk is None or (g.get(dk) or 0) > 0
+                ])
+            pool = [(r.get(field), 1) for r in usable_rows if r.get(field) is not None]
 
         a, b = half_value(first), half_value(second)
         if a is None or b is None or len(pool) < 6:
@@ -1445,7 +1521,19 @@ def render_prompt(data: Mapping[str, Any]) -> str:
             f"spray {g('spray_accuracy')}   "
             f"counter-strafe {g('counter_strafing_shots_good_ratio')}"
         )
+        kd = m.get("kd_ratio") or {}
         add(f"frags    K/D {g('kd_ratio')}   ADR {g('adr')}")
+        if kd.get("pooled") is not None:
+            # Two defensible K/D values exist and the prompt shows deaths a few lines
+            # below, so a model can divide 487 kills by 1.39 and get 350 deaths -- 56
+            # short of the 406 printed. Naming both stops that subtraction.
+            add(
+                f"         (K/D {fmt(kd['mean'], kd['unit'])} averages the {kd['n']} "
+                "per-match ratios, so a short blowout counts as much as a long loss. "
+                f"Pooled over all {kd['pooled_denominator_total']} deaths it is "
+                f"{fmt(kd['pooled'], kd['unit'])}. Cite one consistently; do not "
+                "derive kills or deaths from either.)"
+            )
         add(
             f"utility  flashes {g('flashbang_thrown')}   HE {g('he_thrown')}   "
             f"molotov {g('molotov_thrown')}   smokes {g('smoke_thrown')}"
@@ -1482,7 +1570,20 @@ def render_prompt(data: Mapping[str, Any]) -> str:
                 f"{o_:,}, attempted {a_:,}, won {s_:,}); no trade rate can be computed "
                 "from it. Say nothing about trading or positioning."
             )
-        add(f"         trade kills {g('trade_kills_success_percentage')}")
+        # Both trade percentages are Leetify-computed and neither reproduces from the
+        # raw counters above (see POOLABLE_DENOM), so they must be labelled as the
+        # API's own per-match averages. Without this, "traded-death rate 47.0%" in the
+        # peer table and "won 66 (45.5%)" in the chain read as one number contradicting
+        # itself, and neither can be reconciled with 66/145 or 66/133 by hand.
+        add(
+            f"         trade kills {g('trade_kills_success_percentage')}   "
+            f"traded-death rate {g('traded_deaths_success_percentage')}"
+        )
+        add(
+            "         (both are Leetify's own per-match rates averaged over the "
+            "window, on a denominator the API does not publish. They will not equal "
+            "the chain percentages above; do not recompute or reconcile them.)"
+        )
         op = rolling.get("opening") or {}
         if any(op.values()):
             add(

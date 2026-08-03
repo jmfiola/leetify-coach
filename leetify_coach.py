@@ -642,7 +642,12 @@ def build_window(
     for m in sliced:
         info = meta.get(str(m.get("id"))) or {}
         rank_type = info.get("rank_type")
-        if rank_type is not None and rank_type != PREMIER:
+        if rank_type != PREMIER:
+            # Excluding on `is not None and != PREMIER` failed open: a match absent
+            # from profile.recent_matches has no rank_type, and keeping it labels a
+            # Competitive game as Premier in a block headed "LAST N PREMIER MATCHES".
+            # Both endpoints join 100/100 on every profile tested, so this costs
+            # nothing real and removes the one path to a mislabelled window.
             excluded_non_premier += 1
             continue
         stats = m.get("stats")
@@ -1234,6 +1239,14 @@ def render_prompt(data: Mapping[str, Any]) -> str:
             )
         if window.get("skipped"):
             add(f"({window['skipped']} match(es) skipped — no stats rows)")
+        if rec.get("unknown"):
+            # record_of counts these so the record sums to the window size, but a
+            # header reading "10W-11L-2T" over a 28-match window silently loses 5
+            # games and invites the model to compute a 43% winrate from 23.
+            add(
+                f"({rec['unknown']} match(es) have no recorded outcome; the W-L-T above "
+                "covers the rest. Do not compute a winrate from it.)"
+            )
         m = recent["means"]
 
         def g(field: str, digits: int | None = None) -> str:

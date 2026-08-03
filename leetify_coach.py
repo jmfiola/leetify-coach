@@ -61,6 +61,10 @@ RAW_FIELDS = [
     "total_kills", "total_deaths", "total_hs_kills",
     "traded_death_opportunities", "traded_death_attempts", "traded_deaths_succeed",
     "trade_kill_opportunities", "trade_kill_attempts", "trade_kills_succeed",
+    # Carried only as counter-strafe's RATIO_DENOM denominator. Every key in that
+    # table must be present on a normalized row or the zero-denominator guard reads
+    # None and drops EVERY row -- which is how this stat briefly rendered "n/a".
+    "counter_strafing_shots_all",
 ]
 
 ROLLING_RENAMES = {                      # trap 4: the rolling block spells these differently
@@ -131,7 +135,32 @@ RATIO_DENOM = {
     "traded_death_opportunity_rate":     "total_deaths",
     "traded_deaths_success_percentage":  "traded_death_attempts",
     "trade_kills_success_percentage":    "trade_kill_attempts",
+    # good/all, verified 815/815 at 4dp over the same 820 rows (the 5 remaining rows
+    # are the attempts==0 ones this entry exists to exclude). Those 5 report the ratio
+    # as a real 0 with 163-585 shots fired, which is undefined and not 0% -- one such
+    # row moved a rendered counter-strafe figure 65.9% <- 68.5% and inflated a
+    # half-vs-half delta to 5.5x its true size, 84% of the noise band from one row.
+    "counter_strafing_shots_good_ratio": "counter_strafing_shots_all",
 }
+
+# Pooling a ratio needs its denominator to be a comparable unit across matches.
+# counter-strafe's is SHOTS, so pooling weights a 585-shot match 3.6x a 163-shot one --
+# defensible, but it would add a second rendered number for a stat the spec pins as a
+# per-match average, for no question anyone asked. The fake-zero exclusion above is
+# what that entry is for.
+NOT_POOLED = DERIVED_FIELDS | {"counter_strafing_shots_good_ratio"}
+
+
+# A denominator that normalize_row does not carry reads as None on every row, and the
+# zero-denominator guards then reject EVERY row rather than the undefined ones -- the
+# stat silently becomes "n/a" instead of slightly wrong. Adding the counter-strafe entry
+# hit exactly that. Checked here, at import, because it is a fact about these two tables
+# and needs no cache to verify.
+_missing_denoms = sorted(set(RATIO_DENOM.values()) - set(RAW_FIELDS) - set(MATCH_FIELDS))
+assert not _missing_denoms, (
+    f"RATIO_DENOM denominators absent from RAW_FIELDS/MATCH_FIELDS: {_missing_denoms}"
+)
+del _missing_denoms
 
 
 def poolable_denom(field: str) -> str | None:
@@ -140,7 +169,7 @@ def poolable_denom(field: str) -> str | None:
     DERIVED_FIELDS are already pooled as their primary value, so they have no second
     figure to show.
     """
-    return None if field in DERIVED_FIELDS else RATIO_DENOM.get(field)
+    return None if field in NOT_POOLED else RATIO_DENOM.get(field)
 
 MIN_MAP_MATCHES   = 3
 MIN_PEER_DENOM    = 20
@@ -581,11 +610,23 @@ def peer_benchmarks(
 
 
 def _peer_value(row: Mapping[str, Any], field: str) -> float | None:
-    """Count fields become per-round rates; everything else is already canonical."""
+    """Count fields become per-round rates; everything else is already canonical.
+
+    A zero-denominator ratio is excluded here, the same rule recent_block applies to
+    the window. It was missing on BOTH peer operands: a lobby where the player took
+    no counter-strafe shots or had no trade attempts arrives from the API as a real
+    0, so the mean of the player's own `you` column disagreed with the identically
+    labelled window figure (trade kills 39.4% against 45.0% for one profile), and
+    the peer p50 moved with it. One guard here covers the player's side, the peer
+    side and _rank_in_lobby, which all read through this function.
+    """
     if field in COUNT_FIELDS:
         rounds = row.get("rounds_count")
         thrown = row.get(field)
         return thrown / rounds if rounds and thrown is not None else None
+    dkey = RATIO_DENOM.get(field)
+    if dkey is not None and not (row.get(dkey) or 0) > 0:
+        return None
     return row.get(field)
 
 
@@ -666,6 +707,10 @@ def cmd_fetch(args: argparse.Namespace) -> int:
     import httpx
 
     cache_dir = Path(args.cache_dir)
+    if cache_dir.exists() and not cache_dir.is_dir():
+        # mkdir(exist_ok=True) still raises FileExistsError when the path is a FILE,
+        # so `--cache-dir` pointed at one died with a raw traceback.
+        raise CoachError(f"--cache-dir {cache_dir} exists and is not a directory")
     cache_dir.mkdir(parents=True, exist_ok=True)
     steam64 = str(args.steam64_id)
     profile_path, matches_path = cache_paths(cache_dir, steam64)
@@ -676,7 +721,16 @@ def cmd_fetch(args: argparse.Namespace) -> int:
         so a failed fetch cannot poison a later `stats`."""
         nonlocal made
         if dest.exists() and not args.force:
-            return read_json(dest)
+            cached = read_json(dest)
+            # The isinstance check below guarded fresh responses only, so a cache HIT
+            # skipped it and a truncated or hand-edited file reached the caller as the
+            # wrong type -- `profile.get` on a list, AttributeError, raw traceback.
+            if not isinstance(cached, expect):
+                raise CoachError(
+                    f"cached {dest} holds {type(cached).__name__}, expected "
+                    f"{expect.__name__}; delete it or pass --force"
+                )
+            return cached
         if made:
             time.sleep(REQUEST_DELAY)   # slept only between requests actually made
         with httpx.Client(
@@ -865,7 +919,13 @@ def record_of(rows: Sequence[Mapping[str, Any]]) -> dict[str, int]:
     """
     rec = {"wins": 0, "losses": 0, "ties": 0, "unknown": 0}
     for row in rows:
-        key = {"win": "wins", "loss": "losses", "tie": "ties"}.get(row.get("outcome"))
+        # .get() on an unhashable outcome (a list, from a malformed or hand-edited
+        # cache) raises TypeError, not a miss. Anything that is not a string is not
+        # one of the three outcomes, so it is `unknown` by the same rule as a typo.
+        outcome = row.get("outcome")
+        key = {"win": "wins", "loss": "losses", "tie": "ties"}.get(
+            outcome if isinstance(outcome, str) else ""
+        )
         rec[key or "unknown"] += 1
     return rec
 
@@ -985,7 +1045,10 @@ def per_map_block(rows: Sequence[Mapping[str, Any]]) -> tuple[dict[str, Any], di
     """Per-map rating/ADR/record, gated at MIN_MAP_MATCHES. Premier-only by construction."""
     by_map: dict[str, list[Mapping[str, Any]]] = {}
     for row in rows:
-        by_map.setdefault(row.get("map_name") or "unknown", []).append(row)
+        # A non-string map_name would be used as a dict key and raise TypeError if
+        # unhashable; group it under the same "unknown" bucket as a missing one.
+        name = row.get("map_name")
+        by_map.setdefault(name if isinstance(name, str) and name else "unknown", []).append(row)
     kept: dict[str, Any] = {}
     excluded: dict[str, int] = {}
     for map_name, group in sorted(by_map.items(), key=lambda kv: (-len(kv[1]), kv[0])):

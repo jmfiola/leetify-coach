@@ -1423,6 +1423,261 @@ def render_prompt(data: Mapping[str, Any]) -> str:
     return "\n".join(out)
 
 
+PROMPT_TEMPLATE = """\
+You are a CS2 coach. Below are match statistics for {calibration}.
+Calibrate every recommendation to that level: assume solid mechanics and map
+knowledge, no dedicated practice routine, and 5-stack ranked play rather than
+scrimmed team CS.
+
+Write exactly 4 observations, ordered by how much rating you expect each to
+gain if acted on, largest first.
+
+Each observation has exactly three parts:
+
+  WHAT — one sentence naming the stat, its value, and its peer benchmark. If no
+  benchmark is listed for that stat, do not claim the value is good or bad;
+  describe only how it has changed.
+  WHY  — one sentence on the in-game behavior producing this number. Name a
+  concrete round situation, not a category.
+  DO   — one practice action specific enough to start today without further
+  decisions: name the map, the mode (aim_botz / retake / DM / workshop /
+  live match), the duration or rep count, and the success criterion.
+
+Hard rules:
+- At most 2 observations from the same skill area (aim, positioning, utility,
+  trading).
+- Exactly one observation must be about a STRENGTH and how to leverage it —
+  which role to take, which duels to seek.
+- Do not use the words "improve", "work on", "focus on", or "be more aware".
+  Every DO must be a countable action.
+- Do not state whether a number is good or bad unless a benchmark for it
+  appears above.
+- Only the WHAT CHANGED block contains real trends. Do not infer a trend from
+  any other number.
+- Trade success and attempt rates depend on teammates. Never base a
+  recommendation on them, and never use them as a success criterion.
+- You cannot see where the player dies. The API has no round timeline, no kill
+  feed, and no coordinates. You may say a benchmarked gap exists in tradeable-
+  death share; you may not claim to know which angles they hold or that they
+  over-peek.
+- If the data contradicts itself, say so in one line rather than picking a side.
+
+{data}
+"""
+
+REPORT_TEMPLATE = """\
+You are a CS2 coach writing a written coaching report for {calibration}.
+Calibrate every recommendation to that level: assume solid mechanics and map
+knowledge, no dedicated practice routine, and 5-stack ranked play rather than
+scrimmed team CS.
+
+Write the report in GitHub-flavored Markdown with exactly these sections, in
+this order:
+
+# CS2 Coaching Read — <name> (<rank, or "no Premier rating on record">)
+One line naming the window: match count, date range, and that Competitive
+matches are excluded because they use a different rank scale.
+
+## The short version
+The single strongest thing in their data, then the two things to change, each
+one bold sentence followed by the numbers that carry it. No more than 200 words.
+
+## 1..N — one numbered section per finding, 3 to 5 sections
+Each section: a heading naming the behavior (not the stat), the numbers in a
+small table or fenced block, what produces the number in-game, and a bolded
+"Try this:" action plus a bolded "Judge it on:" success criterion. The success
+criterion must be a number they can check themselves in Leetify.
+At least one section must be about a strength and how to use it.
+One section must be titled so it is clear it corrects something Leetify's own
+UI shows them that is misleading, IF the data block contains such a case.
+
+## What to do, in order
+A numbered list, cheapest-and-best-supported first, weakest-evidence last.
+Say which maps to practice on and why, using the per-map table.
+
+## How much to trust this
+Three labelled groups: what is solid, what is plausible but unverified, and
+what not to act on. Derive these ONLY from the "WHAT THIS DATA CAN AND CANNOT
+SUPPORT" block below.
+
+Hard rules — the report is worthless if it breaks these:
+- NEVER write a p-value, a correlation coefficient, an r value, a confidence
+  interval, a standard deviation, "statistically significant", or a percentile
+  that does not appear verbatim in the data block. None of them are computed by
+  this tool. Inventing one is the worst failure available to you.
+- Confidence claims may rest on exactly three things: the sample counts shown,
+  whether a peer benchmark row exists for that stat, and whether the stat
+  cleared the permutation noise band. Nothing else.
+- Do not state whether a number is good or bad unless a benchmark for it
+  appears in the data block.
+- Only the WHAT CHANGED block contains real trends. If it says the stats are
+  flat, say the player is stable — do not narrate a decline.
+- Trade success and attempt rates depend on teammates. Never base a
+  recommendation on them and never use them as a success criterion.
+- You cannot see where the player dies: no round timeline, no kill feed, no
+  coordinates. Tradeable-death share is an upper bound on a positioning
+  problem, not a measurement of one. Say so wherever you use it.
+- Do not use the words "improve", "work on", "focus on", or "be more aware".
+  Every action must be countable.
+- Every number you write must appear in the data block below. Do not compute
+  new ones, do not round differently, do not extrapolate a per-match figure to
+  a season.
+- If the data contradicts itself, say so in one line rather than picking a side.
+- If a section has too little data to say anything honest, say that in one line
+  and move on. A short honest report beats a padded one.
+
+{data}
+"""
+
+
+def support_block(data: Mapping[str, Any]) -> str:
+    """The only three things a confidence claim may rest on.
+
+    Gap 3: without this the model reaches for p-values and correlation
+    coefficients it has no way to compute, because COACHING.md's appendix (written
+    from throwaway scripts) has them and the Cut list deliberately removed the
+    correlations block that would reproduce them.
+    """
+    lines = ["=== WHAT THIS DATA CAN AND CANNOT SUPPORT ==="]
+    window = data.get("window") or {}
+    size = window.get("size") or 0
+    lines.append(
+        f"Sample: {size} Premier matches"
+        + (
+            f" ({(window.get('start') or '')[:10]} to {(window.get('end') or '')[:10]})"
+            if size else ""
+        )
+        + ". Counts and sums over this window are arithmetic and are solid."
+    )
+
+    peers = data.get("peers") or {}
+    benched = [k for k, v in peers.items() if isinstance(v, dict) and "p50" in v]
+    if benched:
+        lines.append(
+            f"Benchmarked against {peers.get('n_players', 0)} peers in "
+            f"{peers.get('n_lobbies', 0)} of the player's own lobbies: "
+            + ", ".join(LABELS.get(f, f) for f in benched)
+            + ". Only these stats have a reference point."
+        )
+    else:
+        lines.append(
+            "No peer benchmark cleared the sample-size guards. NOTHING here can be "
+            "called good or bad by comparison — describe values, do not rank them."
+        )
+    omitted = peers.get("omitted") or {}
+    if omitted:
+        lines.append(
+            "Not benchmarked (insufficient peer sample): "
+            + ", ".join(LABELS.get(f, f) for f in omitted)
+            + "."
+        )
+
+    changed = data.get("changed") or {}
+    if changed.get("omitted"):
+        lines.append(f"No trend was testable: {changed['omitted']}")
+    elif changed.get("fields"):
+        lines.append(
+            "Cleared the noise band (these are the ONLY real trends): "
+            + ", ".join(LABELS.get(f, f) for f in changed["fields"])
+            + f". Band from {changed.get('shuffles')} permutations."
+        )
+        if changed.get("multiple_comparisons_warning"):
+            lines.append(changed["multiple_comparisons_warning"])
+    else:
+        lines.append(
+            f"No stat cleared the {changed.get('shuffles', 0)}-permutation noise band. "
+            "There is NO trend in this window. A stable player is a real finding; "
+            "do not manufacture a decline."
+        )
+
+    rank = data.get("rank") or {}
+    if rank.get("delta") is not None and rank.get("rated_matches"):
+        lines.append(
+            f"The rank trajectory ({int(rank['delta']):+,} elo over "
+            f"{rank['rated_matches']} rated games) is the one movement with a real "
+            "effect size. Trust it over any per-stat comparison."
+        )
+
+    pillars = (data.get("rolling") or {}).get("pillars_percentile") or {}
+    if any(pillars.values()):
+        # Derived, not hardcoded. The spec's template asserts "this player's aim
+        # percentile is high; do not recommend aim training" -- true of cob, false
+        # for Eric at aim 34, and a false premise in a hard rule is worse than none.
+        strong = [k for k, v in pillars.items() if v and v["value"] >= 60]
+        weak = [k for k, v in pillars.items() if v and v["value"] < 40]
+        if strong:
+            lines.append(
+                "Strongest pillar(s) by percentile: " + ", ".join(strong)
+                + " — the required STRENGTH observation should come from here, and do "
+                "not prescribe practice for these."
+            )
+        if weak:
+            lines.append("Weakest pillar(s) by percentile: " + ", ".join(weak) + ".")
+
+    lines.append(
+        "The API has per-match totals only: no round timeline, no kill feed, no "
+        "coordinates, no positions. Dead fields (always 0 for every player): "
+        "shots_hit_foe_head, flash_assist."
+    )
+    return "\n".join(lines)
+
+
+def build_full_prompt(data: Mapping[str, Any], report: bool) -> str:
+    template = REPORT_TEMPLATE if report else PROMPT_TEMPLATE
+    body = f"{support_block(data)}\n\n{render_prompt(data)}"
+    return template.format(calibration=calibration_line(data), data=body)
+
+
+def run_claude(prompt: str, model: str | None) -> str:
+    if shutil.which("claude") is None:
+        raise CoachError("claude not found on PATH; use `--dry-run` to print the prompt")
+    argv = ["claude", "-p"] + (["--model", model] if model else [])
+    try:
+        proc = subprocess.run(
+            argv, input=prompt, text=True, capture_output=True, timeout=300, check=False
+        )
+    except subprocess.TimeoutExpired:
+        # Without timeout= this hangs forever with no output, since capture_output
+        # hides even the auth prompt.
+        raise CoachError("claude did not respond within 300s") from None
+    if proc.returncode != 0:
+        # A bad --model puts the explanation on stdout with empty stderr.
+        detail = (proc.stderr or "").strip() or (proc.stdout or "").strip()
+        raise CoachError(f"claude exited {proc.returncode}: {detail[:400]}")
+    text = (proc.stdout or "").strip()
+    if not text:
+        # Otherwise indistinguishable from success.
+        raise CoachError("claude exited 0 but returned nothing")
+    return text
+
+
+def cmd_insights(args: argparse.Namespace) -> int:
+    path = Path(args.insights)
+    data = read_json(path)
+    if not isinstance(data, dict):
+        raise CoachError(f"{path} is unparseable; re-run `leetify stats`")
+    if not data.get("window", {}).get("size"):
+        raise CoachError(
+            f"{path} has an empty window; re-run `leetify stats` with a wider --last"
+        )
+    prompt = build_full_prompt(data, args.report)
+    if len(prompt) < 200:
+        # claude would return its own "Input must be provided" error for what is a
+        # leetify problem.
+        raise CoachError("the rendered prompt is nearly empty; re-run `leetify stats`")
+    if args.dry_run:
+        print(prompt)
+        return 0
+    text = run_claude(prompt, args.model)
+    if args.out:
+        Path(args.out).parent.mkdir(parents=True, exist_ok=True)
+        Path(args.out).write_text(text + "\n", encoding="utf-8")
+        print(f"wrote {args.out}")
+    else:
+        print(text)
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="leetify", description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
@@ -1440,6 +1695,14 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--out", default="insights.json")
     s.add_argument("--steam64-id", default=None)
     s.set_defaults(func=cmd_stats)
+
+    i = sub.add_parser("insights", help="render insights.json and send it to claude -p")
+    i.add_argument("--insights", default="insights.json")
+    i.add_argument("--dry-run", action="store_true", help="print the prompt, do not call claude")
+    i.add_argument("--model", default=None)
+    i.add_argument("--report", action="store_true", help="long-form written report")
+    i.add_argument("--out", default=None, help="write the response here instead of stdout")
+    i.set_defaults(func=cmd_insights)
     return parser
 
 

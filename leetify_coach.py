@@ -1074,6 +1074,9 @@ def recent_block(window: Mapping[str, Any]) -> dict[str, Any]:
         "means": means,
         "trade_chain": chain,
         "dropped_fields": dropped,
+        # Counted, not inferred: the renderer states this so the spray mean is not read
+        # as clean. See the note beside the spray line for why it cannot be excluded.
+        "spray_zero_matches": sum(1 for r in rows if r.get("spray_accuracy") == 0),
     }
     if kills:
         # accuracy_head is headshot accuracy per SHOT (11.0%). This is HS% of kills
@@ -1747,6 +1750,20 @@ def render_prompt(data: Mapping[str, Any]) -> str:
             f"spray {g('spray_accuracy')}   "
             f"counter-strafe {g('counter_strafing_shots_good_ratio')}"
         )
+        # The API reports spray_accuracy as a real 0 and never as null, and it ships no
+        # spray-shot counter, so a 0 is either "sprayed and hit nothing" or "the field is
+        # missing" and nothing in the data distinguishes them. Every other zero-
+        # denominator ratio here is excluded by RATIO_DENOM; this one cannot be, so the
+        # count is stated instead. Both readings are visible across the caches: some
+        # zero rows are 55-100 shots at 32-40% accuracy (a tap-only game is plausible),
+        # others are 163-268 shots at 9-20% (a missing field is likelier).
+        spray_zeros = recent.get("spray_zero_matches") or 0
+        if spray_zeros:
+            add(
+                f"         ({spray_zeros} of {size} matches report spray 0.0%, which the "
+                "API does not distinguish from a missing value — it publishes no spray "
+                "shot count. The spray mean above includes them; treat it as a floor.)"
+            )
         kd = m.get("kd_ratio") or {}
         add(f"frags    K/D {g('kd_ratio')}   ADR {g('adr')}")
         if kd.get("pooled") is not None:

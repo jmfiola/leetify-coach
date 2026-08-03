@@ -430,8 +430,17 @@ def normalize_row(row: Mapping[str, Any]) -> dict[str, Any]:
     for api_name, (canon, _unit, scale) in MATCH_FIELDS.items():
         v = num(row, api_name)
         out[canon] = None if v is None else v * scale
+    # Every field in these three tables is an event counter -- rounds, kills, deaths,
+    # grenades thrown -- so a negative one is corrupt, not small, and it is the only
+    # corruption in this file that produces a confident wrong number instead of a
+    # traceback: a hand-edited rounds_count of -364 printed `'rounds': -364` and
+    # subtracted itself out of every per-round denominator, quietly inflating each
+    # utility rate. Dropped to None rather than clamped to 0, because a 0 denominator
+    # is a real state the guards already exclude while a 0 numerator is a measurement.
+    # None is the shape a missing counter already has, so no consumer needs a new branch.
     for f in COUNT_FIELDS + RAW_FIELDS + UNAGGREGATED_FIELDS:
-        out[f] = num(row, f)
+        v = num(row, f)
+        out[f] = None if v is not None and v < 0 else v
     out["steam64_id"] = str(row.get("steam64_id") or "")
     out["name"] = row.get("name")
     out["initial_team_number"] = row.get("initial_team_number")
@@ -449,7 +458,12 @@ def normalize_row(row: Mapping[str, Any]) -> dict[str, Any]:
 def normalize_rolling(stats: Mapping[str, Any] | None) -> dict[str, float | None]:
     """Rolling values arrive already in canonical units -- renames only, no scaling."""
     out: dict[str, float | None] = {}
-    for key, value in (stats or {}).items():
+    # `or {}` catches None but not a non-Mapping: a hand-edited profile.stats of the
+    # wrong shape reached .items() and died with a raw AttributeError. Every consumer
+    # already handles an empty rolling block (the entry lines render "n/a").
+    if not isinstance(stats, Mapping):
+        return out
+    for key, value in stats.items():
         canon = ROLLING_RENAMES.get(key, key)
         out[canon] = num(stats, key) if isinstance(value, (int, float)) else None
     return out
@@ -989,7 +1003,10 @@ def record_of(rows: Sequence[Mapping[str, Any]]) -> dict[str, int]:
         # .get() on an unhashable outcome (a list, from a malformed or hand-edited
         # cache) raises TypeError, not a miss. Anything that is not a string is not
         # one of the three outcomes, so it is `unknown` by the same rule as a typo.
-        outcome = row.get("outcome")
+        # A row that is not a Mapping has no outcome at all, which is the same verdict:
+        # counting it `unknown` keeps the record summing to the window size, where
+        # skipping it would make wins+losses+ties+unknown quietly disagree with `size`.
+        outcome = row.get("outcome") if isinstance(row, Mapping) else None
         key = {"win": "wins", "loss": "losses", "tie": "ties"}.get(
             outcome if isinstance(outcome, str) else ""
         )
@@ -1600,7 +1617,11 @@ def cmd_stats(args: argparse.Namespace) -> int:
 def fmt(value: float | None, unit: str | None, digits: int | None = None) -> str:
     """One number, one unit, always labelled. `delta` carries an explicit sign --
     without it the model cannot tell above-average from below."""
-    if value is None:
+    # Not just None: a string reached the format spec and raised ValueError: Unknown
+    # format code 'f'. Every value here has passed num() or _leaf(), so this is only
+    # reachable from a hand-edited insights.json -- but `render_prompt` reads that file
+    # as given, and "n/a" is the honest rendering of a value that is not a number.
+    if not isinstance(value, (int, float)) or isinstance(value, bool):
         return "n/a"
     if unit == "pct":
         return f"{value:.{1 if digits is None else digits}f}%"
@@ -1622,6 +1643,11 @@ def fmt(value: float | None, unit: str | None, digits: int | None = None) -> str
 def _ordinal(n: float) -> str:
     """69th, 71st, 83rd. `f"{n:.0f}th"` yields "71th", which reads as a typo and
     invites the model to treat the whole table as sloppy."""
+    # round() on a str raises TypeError: type str doesn't define __round__. Same
+    # reasoning as fmt() -- unreachable from a fetched cache, reachable from an edited
+    # insights.json, and "n/a" is the only honest rendering of a non-number.
+    if not isinstance(n, (int, float)) or isinstance(n, bool):
+        return "n/a"
     i = int(round(n))
     suffix = "th" if i % 100 in (11, 12, 13) else {1: "st", 2: "nd", 3: "rd"}.get(i % 10, "th")
     return f"{i}{suffix}"

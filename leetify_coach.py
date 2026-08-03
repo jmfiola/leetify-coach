@@ -1531,6 +1531,30 @@ def render_prompt(data: Mapping[str, Any]) -> str:
         if side:
             parts.append(f"({' / '.join(side)} — not distinguishable, n=~30)")
         add("  ".join(parts))
+        # These deltas arrive from the API with no band of their own, so nothing here
+        # says which of them are movement and which are zero. The permutation band the
+        # tool measured on this player's own per-match rating is the one honest yardstick
+        # available: a pillar delta smaller than it is inside the noise this very window
+        # produces. Without this, `opening +0.009` reads as "slightly above average" and
+        # gets an observation written about it.
+        band = ((data.get("changed") or {}).get("bands") or {}).get("leetify_rating") or {}
+        anchor = band.get("band")
+        if isinstance(anchor, (int, float)) and anchor > 0:
+            small = [
+                k for k in ("clutch", "opening")
+                if isinstance((v := delta.get(k)), dict) and abs(v["value"]) < anchor
+            ]
+            add(
+                f"(scale anchor: the noise band measured on this player's own per-match "
+                f"rating is +/-{anchor:.3f}"
+                + (
+                    f", so {', '.join(small)} "
+                    + ("is" if len(small) == 1 else "are")
+                    + " inside it and not distinguishable from average"
+                    if small else " — every delta above clears it"
+                )
+                + ")"
+            )
 
     recent = data.get("recent")
     if recent and size:
@@ -1646,12 +1670,22 @@ def render_prompt(data: Mapping[str, Any]) -> str:
                 f"T opening duels "
                 f"{fmt((op.get('t_duel_pct') or {}).get('value'), 'pct')}"
             )
+            # The API field is ct_opening_aggression_SUCCESS_RATE. Labelled "CT
+            # aggression 37.6%" it reads as how often the player plays aggressively --
+            # and 37.6% then invites "you are passive on CT, take more duels", which is
+            # a recommendation built on a misread field. It is the share of aggressive
+            # opening actions that WORKED. Nothing here measures how often they happen.
             add(
-                f"         CT aggression "
-                f"{fmt((op.get('ct_aggression_pct') or {}).get('value'), 'pct')}   "
-                f"T aggression "
+                f"         opening-aggression success rate: CT "
+                f"{fmt((op.get('ct_aggression_pct') or {}).get('value'), 'pct')}   T "
                 f"{fmt((op.get('t_aggression_pct') or {}).get('value'), 'pct')}   "
                 "(rolling ~30, Leetify-computed)"
+            )
+            add(
+                "         (both entry lines are success rates -- how often these actions "
+                "worked, NOT how often the player took them. Nothing in this data "
+                "measures how aggressively they play or how many opening duels they "
+                "entered, so do not infer passivity or over-aggression from them.)"
             )
         # A stat with a short n is not the same as a stat over the whole window; the
         # count is printed so the model cannot read a 3-match mean as a 28-match one.
@@ -1803,6 +1837,16 @@ def render_prompt(data: Mapping[str, Any]) -> str:
     if per_map:
         add("")
         add(f"=== PER-MAP, PREMIER, >={MIN_MAP_MATCHES} MATCHES ===")
+        # No band is computed per map. The permutation band the tool does compute needs
+        # two halves of ~14 matches each; a 4-match mean's band would be wider still, so
+        # the +0.044-to-(-0.022) spread across these rows cannot be called a difference.
+        # Unlabelled, the rows read as a ranking, and "de_cache is your worst map" is the
+        # first thing written off a 4-match sample.
+        add(
+            "(no noise band is computed per map; these are 3-7 match samples and the "
+            "spread between them is not established as a real difference. Use them to "
+            "pick where to play or practise, never as evidence a map is a weakness.)"
+        )
         thin: list[str] = []
         for map_name, e in per_map.items():
             r = e["record"]
@@ -1878,20 +1922,27 @@ gain if acted on, largest first.
 
 Each observation has exactly three parts:
 
-  WHAT — one sentence naming the stat, its value, and its peer benchmark. If no
-  benchmark is listed for that stat, do not claim the value is good or bad;
-  describe only how it has changed.
-  WHY  — one sentence on the in-game behavior producing this number. Name a
-  concrete round situation, not a category.
-  DO   — one practice action specific enough to start today without further
-  decisions: name the map, the mode (aim_botz / retake / DM / workshop /
-  live match), the duration or rep count, and the success criterion.
+  WHAT — one sentence naming the stat, its value, and its benchmark. A benchmark
+  is either a peer-table row or a pillar percentile; both are listed below. If
+  the stat has neither, do not claim the value is good or bad; describe only how
+  it has changed.
+  WHY  — one sentence on the in-game behavior producing this number. Prefer a
+  concrete round situation. You cannot see rounds, so if the situation is not
+  derivable from a number below, write it as the likely mechanism and mark it
+  with "probably" or "most likely" — an invented certainty is worse than a
+  hedged guess.
+  DO   — one action specific enough to start today without further decisions:
+  name the map, the mode (aim_botz / retake / DM / workshop / live match), the
+  duration or rep count, and the success criterion. For the STRENGTH observation
+  the action is a live-match usage instruction (which role to take, which duels
+  to seek, which side to call), not a practice drill.
 
 Hard rules:
 - At most 2 observations from the same skill area (aim, positioning, utility,
   trading).
 - Exactly one observation must be about a STRENGTH and how to leverage it —
-  which role to take, which duels to seek.
+  which role to take, which duels to seek. Its DO is a live-match instruction;
+  do not prescribe a drill for a strength.
 - Do not use the words "improve", "work on", "focus on", or "be more aware".
   Every DO must be a countable action.
 - Do not state whether a number is good or bad unless a benchmark for it
@@ -1908,10 +1959,16 @@ Hard rules:
 - Never write a p-value, a correlation coefficient, an r value, a confidence
   interval, a standard deviation, or the phrase "statistically significant".
   None are computed and none can be derived from this data. A count of stats
-  expected by chance is not a probability -- do not convert it into one.
-- Every number you write must appear in the data block below. Do not compute new
+  expected by chance is not a probability -- do not convert it into one. This
+  bans the QUANTITIES, not just those words: any invented measurement of how
+  strongly two things relate, how likely something is, or what share of one
+  number falls into a category breaks this rule however it is phrased.
+- Every number you REPORT must appear in the data block below. Do not compute new
   ones, do not round differently, do not extrapolate a per-match figure to a
-  season, and do not form a ratio between two of them.
+  season, and do not form a ratio between two of them. The one exception is a DO
+  success criterion, which is a target to hit rather than a measurement: write it
+  as "get X above <target>", pick the target off the stat's own current value or
+  its peer median, and never present it as something the data already says.
 - If the data contradicts itself, say so in one line rather than picking a side.
 
 {data}
@@ -1939,13 +1996,21 @@ Each section: a heading naming the behavior (not the stat), the numbers in a
 small table or fenced block, what produces the number in-game, and a bolded
 "Try this:" action plus a bolded "Judge it on:" success criterion. The success
 criterion must be a number they can check themselves in Leetify.
-At least one section must be about a strength and how to use it.
+At least one section must be about a strength and how to use it; that section's
+"Try this:" is a live-match usage instruction (role, duels, side), not a drill.
 One section must be titled so it is clear it corrects something Leetify's own
 UI shows them that is misleading, IF the data block contains such a case.
+Where you explain what produces a number in-game, you are inferring: the data
+has no rounds, no kill feed and no positions. Write the mechanism as likely, not
+as observed.
 
 ## What to do, in order
 A numbered list, cheapest-and-best-supported first, weakest-evidence last.
-Say which maps to practice on and why, using the per-map table.
+If the per-map table is present, name maps to practice on — but each row carries
+its own match count and none has a noise band, so rank them as a preference and
+say plainly that map-to-map differences over that few games are not established.
+If the table is absent, say no map has enough matches to prefer rather than
+picking one.
 
 ## How much to trust this
 Three labelled groups: what is solid, what is plausible but unverified, and
@@ -1956,7 +2021,11 @@ Hard rules — the report is worthless if it breaks these:
 - NEVER write a p-value, a correlation coefficient, an r value, a confidence
   interval, a standard deviation, "statistically significant", or a percentile
   that does not appear verbatim in the data block. None of them are computed by
-  this tool. Inventing one is the worst failure available to you.
+  this tool. Inventing one is the worst failure available to you. The ban is on
+  the QUANTITY, not the wording: "X explains most of Y", "roughly 3 in 10 of
+  these deaths", "about a 70% chance" and "this accounts for N rating" are all
+  the same violation written without the banned words. If a number is not below,
+  there is no honest way to phrase it.
 - Confidence claims may rest on exactly three things: the sample counts shown,
   whether a peer benchmark row exists for that stat, and whether the stat
   cleared the permutation noise band. Nothing else.
@@ -1964,16 +2033,19 @@ Hard rules — the report is worthless if it breaks these:
   appears in the data block.
 - Only the WHAT CHANGED block contains real trends. If it says the stats are
   flat, say the player is stable — do not narrate a decline.
-- Trade success and attempt rates depend on teammates. Never base a
-  recommendation on them and never use them as a success criterion.
+- Trade kills, traded-death rate, and trade attempt rates all measure what
+  TEAMMATES did, whatever the table calls them. Never base a recommendation on
+  them and never use one as a success criterion.
 - You cannot see where the player dies: no round timeline, no kill feed, no
   coordinates. Tradeable-death share is an upper bound on a positioning
   problem, not a measurement of one. Say so wherever you use it.
 - Do not use the words "improve", "work on", "focus on", or "be more aware".
   Every action must be countable.
-- Every number you write must appear in the data block below. Do not compute
+- Every number you REPORT must appear in the data block below. Do not compute
   new ones, do not round differently, do not extrapolate a per-match figure to
-  a season.
+  a season. A "Judge it on:" target is the exception — it is a goal, not a
+  measurement — so anchor it to that stat's own current value or peer median and
+  never write it as something the data already shows.
 - If the data contradicts itself, say so in one line rather than picking a side.
 - If a section has too little data to say anything honest, say that in one line
   and move on. A short honest report beats a padded one.
@@ -2106,13 +2178,23 @@ def support_block(data: Mapping[str, Any]) -> str:
         strong = [k for k, v in pillars.items() if v and v["value"] >= 60]
         weak = [k for k, v in pillars.items() if v and v["value"] < 40]
         if strong:
+            # The percentile IS the benchmark for a pillar. Saying only "take the
+            # STRENGTH from here" while another rule demands a peer-table row left the
+            # requirement unsatisfiable -- there is no peer row named "aim", and a
+            # writer resolving that conflict either breaks a rule or invents a row.
             lines.append(
-                "Strongest pillar(s) by percentile: " + ", ".join(strong)
-                + " — the required STRENGTH observation should come from here, and do "
-                "not prescribe practice for these."
+                "Strongest pillar(s) by percentile: "
+                + ", ".join(f"{k} {_ordinal(pillars[k]['value'])}" for k in strong)
+                + " — take the required STRENGTH observation from here. The percentile "
+                "shown here IS that pillar's benchmark, so cite it as the benchmark; "
+                "there is no peer-table row for a pillar. Do not prescribe practice "
+                "for a strength — say how to use it in live matches instead."
             )
         if weak:
-            lines.append("Weakest pillar(s) by percentile: " + ", ".join(weak) + ".")
+            lines.append(
+                "Weakest pillar(s) by percentile: "
+                + ", ".join(f"{k} {_ordinal(pillars[k]['value'])}" for k in weak) + "."
+            )
 
     # This was hardcoded as "dead fields (always 0 for every player):
     # shots_hit_foe_head, flash_assist". It is true for the profile the tool was

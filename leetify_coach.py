@@ -91,9 +91,19 @@ COACHING_FIELDS = [
     "traded_death_opportunity_rate",
 ]
 LOWER_IS_BETTER = {"preaim", "reaction_time", "utility_on_death_avg"}
-PLAYER_CONTROLLED = {                    # false = depends on teammates
+# false = the SUCCESS depends on teammates, so no recommendation may rest on it.
+#
+# The two trade families are the two sides of one event, not one stat twice: per team,
+# sum(trade_kills_succeed) == sum(traded_deaths_succeed) on 15 of 16 cached lobbies. So
+#   traded_deaths_*  is MY death, avenged by a teammate  -> not mine to fix
+#   trade_kill_*     is a teammate's death, avenged by ME -> my own duel
+# trade_kills_success_percentage was listed False here, which was wrong: the numerator is
+# a kill the player got (trade_kills_succeed <= total_kills on 80/80 rows) and the rate is
+# succeed/attempts over the player's OWN counters (77/77 at 4dp). Teammates create the
+# opportunity; the player converts it, and the rate measures the conversion. Banning it
+# discarded the only out-of-band stat in one profile's window as someone else's doing.
+PLAYER_CONTROLLED = {
     "traded_deaths_success_percentage": False,
-    "trade_kills_success_percentage":   False,
 }
 
 # rounds_survived_percentage is not a coaching field (r=+0.84 with kd_ratio -- same
@@ -1065,6 +1075,12 @@ def recent_block(window: Mapping[str, Any]) -> dict[str, Any]:
         "opportunities": int(sum(r.get("traded_death_opportunities") or 0 for r in rows)),
         "attempts":      int(sum(r.get("traded_death_attempts") or 0 for r in rows)),
         "succeed":       int(sum(r.get("traded_deaths_succeed") or 0 for r in rows)),
+        # The mirror event: a teammate's death this player answered. Carried so the
+        # renderer can print trade kills' OWN denominator -- it appears nowhere else,
+        # so the only attempts count on screen used to be the traded-death one, and
+        # multiplying the trade-kill rate by it lands a third low.
+        "kill_attempts": int(sum(r.get("trade_kill_attempts") or 0 for r in rows)),
+        "kill_succeed":  int(sum(r.get("trade_kills_succeed") or 0 for r in rows)),
     }
     kills = sum(r.get("total_kills") or 0 for r in rows)
     hs = sum(r.get("total_hs_kills") or 0 for r in rows)
@@ -1395,7 +1411,16 @@ def changed_block(rows: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
             "second": round(b, STORED_DIGITS),
             "delta": round(delta, STORED_DIGITS),
             "band": round(band, STORED_DIGITS),
-            "pct_change": round(100.0 * delta / a, 1) if a else None,
+            # Not for `delta` units. leetify_rating is an interval scale where 0.000
+            # is the league average, not zero quantity, so a percentage of it measures
+            # how close the baseline sat to average rather than the size of the move:
+            # the same +0.048 renders +240% from a +0.020 base, +4800% from +0.001, and
+            # -480% from -0.010 -- a sign that contradicts the "better" label beside it.
+            # +238.6% was the largest number in one profile's whole prompt, on a stat
+            # labelled a real trend. The absolute pair and the band carry the claim.
+            "pct_change": (
+                round(100.0 * delta / a, 1) if a and unit_for(field) != "delta" else None
+            ),
             "unit": unit_for(field),
             "lower_is_better": lower,
             # Never a bare sign: preaim +0.6 deg and kd_ratio +0.6 are opposite in
@@ -1437,7 +1462,14 @@ def changed_block(rows: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
         "tested": tested,
         "expected_by_chance": expected_by_chance,
         "summary": (
-            f"{tested - len(fields)} of {tested} tracked stats are flat over this window."
+            # "flat" overstates "in band". cob's reaction time moved +54.1ms against a
+            # +/-55.25ms band -- a ratio of 0.98, reported as flat. In-band means the
+            # window cannot distinguish the move from noise, not that nothing moved,
+            # and the difference matters because REPORT_TEMPLATE turns this count into
+            # a sentence about the player.
+            f"{tested - len(fields)} of {tested} tracked stats did not clear their "
+            "noise band (in band means not distinguishable from noise in this window, "
+            "not that the stat held still)."
         ),
     }
     if fields and len(fields) <= expected_by_chance + 1:
@@ -1814,28 +1846,41 @@ def render_prompt(data: Mapping[str, Any]) -> str:
                 "from it. Say nothing about trading or positioning."
             )
         # Both trade percentages are succeed/attempts (verified exact on every cached
-        # row -- see RATIO_DENOM), so the denominator IS the chain's "attempted"
-        # count, not its "tradeable" count. Without saying which, "traded-death rate
-        # 47.0%" here and "won 66 (45.5%)" in the chain read as one number
-        # contradicting itself, when they are a per-match average and a pooled share
-        # of two different denominators.
+        # row -- see RATIO_DENOM), but they are attempts at DIFFERENT events and only
+        # the traded-death one appears in the chain above. Saying "both are over
+        # attempts" with a single attempts count on screen invited multiplying the
+        # trade-kill rate by it: 51.4% x 133 = 68 where the true count is 102, off by
+        # a third. So each rate now carries its own denominator.
         add(
             f"         trade kills {g('trade_kills_success_percentage')}   "
             f"traded-death rate {g('traded_deaths_success_percentage')}"
         )
         td = m.get("traded_deaths_success_percentage") or {}
+        tk_a = int(chain.get("kill_attempts") or 0)
+        tk_s = int(chain.get("kill_succeed") or 0)
         note = (
-            "         (both are per-match averages of a rate whose denominator is "
-            "trades ATTEMPTED, not deaths and not tradeable deaths."
+            "         (each is a per-match average of a rate over trades ATTEMPTED at "
+            "that event, not over deaths and not over tradeable deaths. The two "
+            "denominators are different and only the traded-death one is in the chain "
+            "above."
         )
         if td.get("pooled") is not None and s_ and a_:
             # The chain prints won/tradeable; this rate is won/attempted. Pooled, it is
             # exactly the chain's own succeed/attempts, so a model that divides can be
             # shown the answer instead of being told not to divide.
             note += (
-                f" Pooled over the window the traded-death rate is "
-                f"{fmt(td['pooled'], td['unit'])} = {s_:,}/{a_:,}, the chain's won "
-                "over attempted; the average above differs because each match counts "
+                f" Pooled: traded-death rate {fmt(td['pooled'], td['unit'])} = "
+                f"{s_:,}/{a_:,}, the chain's won over attempted"
+            )
+            if tk_a and tk_s:
+                # Trade kills' denominator appears nowhere else in the prompt, so
+                # without printing it the only attempts count on screen is the wrong one.
+                note += (
+                    f"; trade kills {100.0 * tk_s / tk_a:.1f}% = {tk_s:,}/{tk_a:,}, "
+                    "a separate count of duels this player answered"
+                )
+            note += (
+                ". Each average differs from its pooled value because a match counts "
                 "once regardless of length."
             )
         add(note + ")")
@@ -2133,13 +2178,18 @@ Hard rules:
   appears above.
 - Only the WHAT CHANGED block contains real trends. Do not infer a trend from
   any other number.
-- Trade kills, traded-death rate, and trade attempt rates all measure what
-  TEAMMATES did. Never base a recommendation on them, and never use one as a
-  success criterion, whatever the table calls them.
+- The traded-death rate and the trade attempt rates measure whether TEAMMATES
+  avenged this player's death. Never base a recommendation on them and never use
+  one as a success criterion, whatever the table calls them. Trade kills is the
+  opposite direction and IS the player's own duel — teammates create the
+  opportunity, the player converts it — so you may use it, as a duel-winning
+  stat and never as evidence about the team.
 - You cannot see where the player dies. The API has no round timeline, no kill
   feed, and no coordinates. Tradeable-death share is the only positioning signal
-  present, and only where the peer table puts it below the median; you may never
-  claim to know which angles they hold or that they over-peek.
+  present, and it is an upper bound on a positioning problem rather than a
+  measurement of one — say so wherever you use it. Note a HIGHER share is better
+  (dying where a teammate can answer), so do not read a high one as a weakness.
+  You may never claim to know which angles they hold or that they over-peek.
 - Never write a p-value, a correlation coefficient, an r value, a confidence
   interval, a standard deviation, or the phrase "statistically significant".
   None are computed and none can be derived from this data. A count of stats
@@ -2215,11 +2265,15 @@ Hard rules — the report is worthless if it breaks these:
   cleared the permutation noise band. Nothing else.
 - Do not state whether a number is good or bad unless a benchmark for it
   appears in the data block.
-- Only the WHAT CHANGED block contains real trends. If it says the stats are
-  flat, say the player is stable — do not narrate a decline.
-- Trade kills, traded-death rate, and trade attempt rates all measure what
-  TEAMMATES did, whatever the table calls them. Never base a recommendation on
-  them and never use one as a success criterion.
+- Only the WHAT CHANGED block contains real trends. If nothing cleared its noise
+  band, say no stat cleared its band over this window — do not narrate a decline,
+  and do not upgrade it to "stable" or "consistent" either. A move the window
+  cannot distinguish from noise is not the same as a move that did not happen.
+- The traded-death rate and the trade attempt rates measure whether TEAMMATES
+  avenged this player's death, whatever the table calls them. Never base a
+  recommendation on them and never use one as a success criterion. Trade kills is
+  the mirror and IS the player's own duel — a teammate dies, this player answers
+  it — so you may use it, as a duel-winning stat and never as team evidence.
 - You cannot see where the player dies: no round timeline, no kill feed, no
   coordinates. Tradeable-death share is an upper bound on a positioning
   problem, not a measurement of one. Say so wherever you use it.
@@ -2274,7 +2328,9 @@ format — a stat cited without its caveat is worse than a stat omitted:
 - Do NOT cite any `*` row. They compare won matches to won matches on a small
   sample and the footnote explaining that will not fit.
 - Do NOT cite trade kills, traded-death rate, or trade attempt rates in any
-  form. They measure what TEAMMATES did, whatever the table calls them.
+  form. The traded-death and attempt rates measure whether TEAMMATES avenged this
+  player. Trade kills is the player's own duel, but its denominator is not printed
+  anywhere and the sentence explaining that does not fit here.
 - Do NOT cite anything from WHAT CHANGED if the block says the result is not an
   established trend. "Nothing here is a trend" is the honest reading and it is
   not worth characters.
@@ -2303,10 +2359,10 @@ format — a stat cited without its caveat is worse than a stat omitted:
   plain prose.
 - You cannot see where they die: no round timeline, no kill feed, no
   coordinates. Do not claim to know which angles they hold.
-- If you say the player is stable, use the data block's own count verbatim ("15
-  of 16 tracked stats are flat"). Do NOT round it up to all of them — one stat
-  being out of band and not established as a trend is not the same claim as
-  every stat being flat, and the second one is a number the block contradicts.
+- If you mention stability at all, use the data block's own count verbatim ("15
+  of 16 did not clear their noise band"). Do NOT round it up to all of them — one
+  stat being out of band and not established as a trend is not the same claim as
+  every stat holding still, and the second one is a number the block contradicts.
 - If the rank line says the rating has decayed off the profile, say "decayed"
   when you cite the rank. Presenting it as a live rating is wrong.
 
@@ -2476,20 +2532,37 @@ def support_block(data: Mapping[str, Any]) -> str:
     if not [k for k, v in pillars.items() if v and v["value"] >= 60]:
         peers = data.get("peers") or {}
         rows = [
-            (v["percentile"], LABELS.get(k, k))
+            (v["percentile"], LABELS.get(k, k), k in OUTCOME_LINKED)
             for k, v in peers.items()
             if isinstance(v, dict) and "percentile" in v
             # Teammate-dependent rows measure other people, so a "strength" built on one
             # is a claim about the player's friends. The templates ban them outright.
             and PLAYER_CONTROLLED.get(k) is not False
         ]
+        # Winners-only rows were nominated unmarked, and --discord bans them outright 30
+        # lines later -- so two of cob's three nominated strengths were uncitable there,
+        # and the writer had to break one rule or the other. Every cached profile does
+        # have an unmarked citable row, so the requirement is satisfiable; the list just
+        # has to say which is which. Marked rather than filtered because support_block
+        # does not know the output format and the rows are legitimate in the other two.
         top = sorted(rows, reverse=True)[:3]
         if top:
+            unmarked = [f"{lab} {_ordinal(p)}" for p, lab, star in top if not star]
             lines.append(
                 "No skill pillar reaches the 60th percentile, so the required STRENGTH "
                 "observation has to come from the peer table. Best-benchmarked rows: "
-                + ", ".join(f"{label} {_ordinal(p)}" for p, label in top)
+                + ", ".join(
+                    f"{lab} {_ordinal(p)}" + (" (winners-only)" if star else "")
+                    for p, lab, star in top
+                )
                 + ". Do not prescribe practice for whichever you pick."
+                + (
+                    " A winners-only row carries a smaller sample and some formats "
+                    "forbid citing one; where yours does, take "
+                    + (unmarked[0] if unmarked else "no strength from this list")
+                    + " instead."
+                    if any(star for _, _, star in top) else ""
+                )
             )
         else:
             lines.append(
@@ -2545,7 +2618,21 @@ _META_LINE = re.compile(
     # indented continuation line in a reply hung the CLI with no error at all.
     # Binding the optional word to its own trailing \s* keeps every real meta
     # line matching (verified on 7) at 50,000 spaces in 0.002s.
-    r"^\s*(?:\*|_)*\(?(?:(?:approx\.?|about|~)\s*)?[\d,]{3,6}\s*characters?\b.*$",
+    #
+    # The tail is [^A-Za-z]* and not .*, so the line must be ONLY the count. `.*`
+    # matched two things it should not: it dropped a legitimate action line ending in
+    # a count ("300 character bursts on aim_botz until 30 kills" -- and DISCORD_TEMPLATE
+    # requires a rep count in that line, so a numbered action is exactly what sits
+    # last). Meanwhile `(?:\*|_)*` before the digits had no closing counterpart, so
+    # `_1747 characters_` and `__1,850 characters__` did NOT match and survived into
+    # the message, while the bold form did -- italic being the likelier markdown for a
+    # meta aside.
+    # (?![A-Za-z0-9]) rather than \b after `characters`: `_` is a WORD character, so \b
+    # requires a non-word char next and `characters_` never matched -- which is why the
+    # italic form leaked into the message while the bold form was caught. Excluding only
+    # letters and digits still refuses `characters of text follow` and `charactersXY`.
+    r"^\s*[*_]*\(?(?:(?:approx\.?|about|~)\s*)?[\d,]{3,6}\s*characters?"
+    r"(?![A-Za-z0-9])[^A-Za-z]*$",
     re.IGNORECASE,
 )
 

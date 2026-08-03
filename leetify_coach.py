@@ -705,9 +705,34 @@ def recent_block(window: Mapping[str, Any]) -> dict[str, Any]:
         if field in COUNT_FIELDS:
             # Per round, not per match: rounds_count is 9-30, so an unweighted
             # per-match mean lets a 9-round blowout count as much as an overtime.
-            total = sum(r.get(field) or 0 for r in rows)
-            n = sum(1 for r in rows if r.get(field) is not None)
-            value = total / rounds if rounds and n else None
+            # Numerator and denominator must cover the SAME matches. Summing counts
+            # over all rows while dividing by rounds from only the rows that have a
+            # rounds_count inflates every rate (a 0-round row added 13% to the
+            # utility rates in testing) and still reports n as the full window.
+            contributing = [
+                r for r in rows
+                if r.get(field) is not None and (r.get("rounds_count") or 0) > 0
+            ]
+            denom = sum(r["rounds_count"] for r in contributing)
+            total = sum(r[field] for r in contributing)
+            n = len(contributing)
+            value = total / denom if denom else None
+        elif field in DERIVED_FIELDS:
+            # Pooled over the denominator, not a mean of per-match ratios. The spec
+            # defines tradeable-death share as opportunities/deaths and pins 34.5% at
+            # --last 100; the mean-of-ratios gave 34.38 there and 36.28 at --last 28
+            # while render_prompt printed 35.7 from the chain sums -- two numbers for
+            # one stat in one file. Pooling also stops a 9-round blowout with 5 deaths
+            # from weighting as heavily as a 30-round game with 25.
+            dkey = RATIO_DENOM[field]
+            usable = [
+                r for r in rows
+                if r.get(field) is not None and (r.get(dkey) or 0) > 0
+            ]
+            den = sum(r[dkey] for r in usable)
+            # field is a percentage of dkey, so numerator = rate/100 * denominator.
+            value = 100.0 * sum(r[field] / 100.0 * r[dkey] for r in usable) / den if den else None
+            n = len(usable)
         else:
             vals = [r.get(field) for r in rows]
             value = mean(vals)

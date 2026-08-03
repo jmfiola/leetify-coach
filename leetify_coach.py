@@ -104,19 +104,11 @@ OUTCOME_LINKED = {
     "traded_death_opportunity_rate", "traded_deaths_success_percentage",
 }
 
-# stat -> the raw counter its denominator sums over, for MIN_PEER_DENOM.
-RATIO_DENOM = {
-    "kd_ratio":                          "total_deaths",
-    "rounds_survived_percentage":        "rounds_count",
-    "traded_death_opportunity_rate":     "total_deaths",
-    "traded_deaths_success_percentage":  "traded_death_attempts",
-    "trade_kills_success_percentage":    "trade_kill_attempts",
-}
-
-# Ratio stats whose per-match value provably equals numerator/denominator, so a
-# pooled figure is arithmetic rather than a guess. Each was checked row by row over
-# every cached profile (4 distinct profiles, 400 match rows), comparing at the 4
-# decimals the API rounds its rates to:
+# stat -> the raw counter its denominator sums over. Used for the MIN_PEER_DENOM floor
+# and, for everything except DERIVED_FIELDS, for the pooled figure alongside the mean.
+#
+# Every entry was checked row by row over every cached profile (4 distinct profiles,
+# 400 match rows), comparing at the 4 decimals the API rounds its rates to:
 #   kd_ratio                         == total_kills/total_deaths
 #   rounds_survived_percentage       == rounds_survived/rounds_count
 #   traded_deaths_success_percentage == traded_deaths_succeed/traded_death_attempts
@@ -127,12 +119,28 @@ RATIO_DENOM = {
 # 290/400 and 256/400, so the two are easy to confuse on a small sample. Comparing at
 # full float precision instead of 4dp also makes attempts look wrong (266/400), which
 # is what a rounded 0.7143 against a true 0.714285... looks like.
-POOLABLE_DENOM = {
+#
+# This is ONE table on purpose. It was briefly two (a separate POOLABLE_DENOM holding
+# exactly these keys minus DERIVED_FIELDS), which means a denominator correction had to
+# be made in two places to stay consistent -- and getting one of them would have gated
+# the peer floor on one counter while pooling over another: two denominators for one
+# stat, the drift this file works hardest to prevent.
+RATIO_DENOM = {
     "kd_ratio":                          "total_deaths",
     "rounds_survived_percentage":        "rounds_count",
+    "traded_death_opportunity_rate":     "total_deaths",
     "traded_deaths_success_percentage":  "traded_death_attempts",
     "trade_kills_success_percentage":    "trade_kill_attempts",
 }
+
+
+def poolable_denom(field: str) -> str | None:
+    """The counter to pool over, or None if this field is not pooled alongside its mean.
+
+    DERIVED_FIELDS are already pooled as their primary value, so they have no second
+    figure to show.
+    """
+    return None if field in DERIVED_FIELDS else RATIO_DENOM.get(field)
 
 MIN_MAP_MATCHES   = 3
 MIN_PEER_DENOM    = 20
@@ -181,13 +189,22 @@ def num(d: Any, key: str) -> float | None:
 
     A fake zero drags an average toward a wrong conclusion. Cannot distinguish a
     typo'd key from a null field; assert_field_names() covers that.
+
+    NaN and +/-inf are floats, so isinstance alone lets them through and every
+    guard downstream inherits them: NaN compares False against any threshold, so
+    it survives every range check, and `sum()` spreads it across a whole block.
+    A cached NaN rendered "rating +0.029 -> +nan (better, +nan%)" -- a claim of
+    improvement built on a non-number -- and wrote 13 bare NaN literals into
+    insights.json, which is not valid JSON to any non-Python reader. The finite
+    bound also stops 1e308 sums from raising OverflowError in int() and fmean().
     """
     if not isinstance(d, Mapping):
         return None
     v = d.get(key)
     if isinstance(v, bool) or not isinstance(v, (int, float)):
         return None
-    return float(v)
+    v = float(v)
+    return v if -1e15 < v < 1e15 else None
 
 
 def mean(vals: Iterable[float | None]) -> float | None:
@@ -230,11 +247,23 @@ def read_json(path: Path) -> Any:
 
 def write_json_atomic(path: Path, data: Any) -> None:
     """Write via <path>.tmp + os.replace so a killed run cannot truncate a file."""
+    if not path.name or path.is_dir():
+        raise CoachError(f"cannot write {path}: not a writable file path")
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    with tmp.open("w", encoding="utf-8") as fh:
-        json.dump(data, fh, indent=2, sort_keys=False)
-        fh.write("\n")
+    # Not with_suffix: for `--out /tmp` that yields the SIBLING path /tmp.tmp, so the
+    # scratch file lands outside the directory it is supposed to be replacing into --
+    # and os.replace across filesystems is not atomic anyway. Append to the name.
+    tmp = path.parent / (path.name + ".tmp")
+    try:
+        with tmp.open("w", encoding="utf-8") as fh:
+            # allow_nan=False: json.dump happily emits bare NaN/Infinity, which no
+            # other JSON reader accepts. num() screens these out of stats, so this is
+            # the backstop for anything that reaches the writer another way.
+            json.dump(data, fh, indent=2, sort_keys=False, allow_nan=False)
+            fh.write("\n")
+    except (OSError, ValueError) as exc:
+        tmp.unlink(missing_ok=True)
+        raise CoachError(f"cannot write {path}: {exc}") from None
     os.replace(tmp, path)
 
 
@@ -903,13 +932,14 @@ def recent_block(window: Mapping[str, Any]) -> dict[str, Any]:
         # loss. The spec's pinned values are authoritative, so they ship; the pooled
         # figure ships alongside so the two cannot be confused, and the renderer states
         # which is which. Pooling silently instead would contradict verification step 2.
-        if field in POOLABLE_DENOM:
-            dk = POOLABLE_DENOM[field]
+        dk = poolable_denom(field)
+        if dk:
             usable = [r for r in rows if r.get(field) is not None and (r.get(dk) or 0) > 0]
             den = sum(r[dk] for r in usable)
             if den:
-                scale = 1.0 if unit is None else 100.0
-                pooled = scale * sum(r[field] / scale * r[dk] for r in usable) / den
+                # The per-unit scale cancels: scale * sum(v/scale * w) / sum(w) is
+                # sum(v * w) / sum(w) for any scale, so it never needed to be here.
+                pooled = sum(r[field] * r[dk] for r in usable) / den
                 entry["mean_is_per_match_average"] = True
                 entry["pooled"] = round(pooled, 4)
                 entry["pooled_denominator"] = dk
@@ -1128,7 +1158,12 @@ def career_block(profile: Mapping[str, Any]) -> dict[str, Any]:
 
 
 def _pool_mean(pairs: Sequence[tuple[float | None, float]]) -> float | None:
-    """Weighted mean for count fields (weight = rounds), plain mean otherwise."""
+    """Sum of numerators over sum of weights, for whatever the caller pairs up.
+
+    Weight is rounds for count fields and the ratio's own denominator for pooled
+    ratios; only the plain per-match-mean path passes weight 1. So this is a pooled
+    ratio, not an average of ratios -- the caller decides which by what it pairs.
+    """
     num_sum = sum(v for v, _w in pairs if v is not None)
     den = sum(w for v, w in pairs if v is not None)
     return num_sum / den if den else None
@@ -1658,7 +1693,7 @@ def render_prompt(data: Mapping[str, Any]) -> str:
                 "from it. Say nothing about trading or positioning."
             )
         # Both trade percentages are succeed/attempts (verified exact on every cached
-        # row -- see POOLABLE_DENOM), so the denominator IS the chain's "attempted"
+        # row -- see RATIO_DENOM), so the denominator IS the chain's "attempted"
         # count, not its "tradeable" count. Without saying which, "traded-death rate
         # 47.0%" here and "won 66 (45.5%)" in the chain read as one number
         # contradicting itself, when they are a per-match average and a pooled share
@@ -2166,10 +2201,10 @@ def support_block(data: Mapping[str, Any]) -> str:
         )
         + ". Counts and sums over this window are arithmetic and are solid."
     )
-    # aggregate() has always stored privacy_mode; nothing read it. cmd_stats only
-    # errors when the mode is non-public AND no matches came back, so the realistic
-    # case -- matches visible but silently incomplete -- reached the model with no
-    # marker at all, and the fetch-time warning goes to a terminal nobody re-reads.
+    # Surface privacy_mode in the prompt. cmd_stats only errors when the mode is
+    # non-public AND no matches came back, so the realistic case -- matches visible but
+    # silently incomplete -- would otherwise reach the model with no marker at all, and
+    # the fetch-time warning goes to a terminal nobody re-reads.
     privacy = data.get("privacy_mode")
     if privacy is not None and privacy != "public":
         lines.append(
@@ -2357,7 +2392,14 @@ def build_full_prompt(
 
 
 _META_LINE = re.compile(
-    r"^\s*(?:\*|_)*\(?\s*(?:approx\.?|about|~)?\s*[\d,]{3,6}\s*characters?\b.*$",
+    # The three \s* runs this used to have were adjacent and separated only by
+    # optional groups, so a non-matching tail backtracked exponentially: 1,600
+    # leading spaces took 6.3s and 5,000 never returned. strip_meta runs this on
+    # the first AND last line and fit_discord calls strip_meta twice, so one
+    # indented continuation line in a reply hung the CLI with no error at all.
+    # Binding the optional word to its own trailing \s* keeps every real meta
+    # line matching (verified on 7) at 50,000 spaces in 0.002s.
+    r"^\s*(?:\*|_)*\(?(?:(?:approx\.?|about|~)\s*)?[\d,]{3,6}\s*characters?\b.*$",
     re.IGNORECASE,
 )
 
@@ -2387,6 +2429,14 @@ def strip_meta(text: str) -> str:
     return "\n".join(lines)
 
 
+def _nonempty(text: str) -> str:
+    if not text:
+        raise CoachError(
+            "claude returned only a character count or a horizontal rule, no message"
+        )
+    return text
+
+
 def fit_discord(text: str, prompt: str, model: str | None) -> str:
     """Enforce the 2,000-character limit without ever cutting a line in half.
 
@@ -2398,7 +2448,11 @@ def fit_discord(text: str, prompt: str, model: str | None) -> str:
     one. So: ask once for a shorter version, and if that still overshoots, drop
     whole trailing lines and say on stderr which were dropped.
     """
-    text = strip_meta(text)
+    # run_claude rejects an empty reply because it is indistinguishable from
+    # success; strip_meta can recreate exactly that state by removing everything
+    # (a reply of just "---" or just a character count), and then "wrote <file>"
+    # asserts success over an empty file. Guard both strip_meta calls.
+    text = _nonempty(strip_meta(text))
     if len(text) <= DISCORD_LIMIT:
         return text
     over = len(text) - DISCORD_LIMIT
@@ -2414,7 +2468,7 @@ def fit_discord(text: str, prompt: str, model: str | None) -> str:
         "without its caveat is worse than no number, so drop the observation entirely "
         "rather than keeping it unqualified. Keep the strength and both fixes."
     )
-    second = strip_meta(run_claude(retry, model))
+    second = _nonempty(strip_meta(run_claude(retry, model)))
     if len(second) <= DISCORD_LIMIT:
         return second
     # Both attempts overshot. Drop trailing LINES until it fits -- a line is a whole
@@ -2495,12 +2549,26 @@ def cmd_insights(args: argparse.Namespace) -> int:
     if args.dry_run:
         print(prompt)
         return 0
+    # Check the destination BEFORE spending a claude call. Writing afterwards means an
+    # unwritable --out costs a nested invocation and then throws the reply away, which
+    # is worse than either failure alone.
+    # `args.out is not None`, not truthiness: --out "" is a mistake worth reporting, and
+    # treating it as "no --out" silently prints to stdout after paying for a call.
+    out_path = Path(args.out) if args.out is not None else None
+    if out_path is not None and (not out_path.name or out_path.is_dir()):
+        raise CoachError(f"cannot write {args.out!r}: not a writable file path")
     text = run_claude(prompt, args.model)
     if args.discord:
         text = fit_discord(text, prompt, args.model)
-    if args.out:
-        Path(args.out).parent.mkdir(parents=True, exist_ok=True)
-        Path(args.out).write_text(text + "\n", encoding="utf-8")
+    if out_path is not None:
+        try:
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            out_path.write_text(text + "\n", encoding="utf-8")
+        except OSError as exc:
+            # The reply cost a call and is not recoverable from the exception, so print
+            # it rather than losing it to a failed write.
+            print(text)
+            raise CoachError(f"cannot write {out_path}: {exc}") from None
         print(f"wrote {args.out}")
     else:
         print(text)

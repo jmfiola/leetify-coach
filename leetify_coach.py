@@ -69,6 +69,12 @@ ROLLING_RENAMES = {                      # trap 4: the rolling block spells thes
 
 DERIVED_FIELDS = {"traded_death_opportunity_rate"}
 
+# Carried through solely so support_block can state their emptiness from a count
+# instead of asserting it. Trap 3 calls these dead, and they are dead for the
+# profile the spec was written from -- but flash_assist is nonzero in 14-35 of 100
+# matches on three other profiles tested, so the claim cannot be hardcoded.
+UNAGGREGATED_FIELDS = ["shots_hit_foe_head", "flash_assist"]
+
 COACHING_FIELDS = [
     "leetify_rating",
     "preaim", "reaction_time", "head_accuracy_pct", "spray_accuracy",
@@ -110,6 +116,7 @@ MIN_MAP_MATCHES   = 3
 MIN_PEER_DENOM    = 20
 MIN_PEER_LOBBIES  = 4    # spec: skip a stat if fewer than 4 lobbies contributed
 MIN_PEER_VALUES   = 10   # gap 4: 4 lobbies can still contribute only 3 peers
+MIN_MY_WON_LOBBIES = 2   # for OUTCOME_LINKED: the player's own side must also be wins
 
 LABELS = {                          # display names differ from field names
     "leetify_rating": "rating",
@@ -276,7 +283,7 @@ def normalize_row(row: Mapping[str, Any]) -> dict[str, Any]:
     for api_name, (canon, _unit, scale) in MATCH_FIELDS.items():
         v = num(row, api_name)
         out[canon] = None if v is None else v * scale
-    for f in COUNT_FIELDS + RAW_FIELDS:
+    for f in COUNT_FIELDS + RAW_FIELDS + UNAGGREGATED_FIELDS:
         out[f] = num(row, f)
     out["steam64_id"] = str(row.get("steam64_id") or "")
     out["name"] = row.get("name")
@@ -365,7 +372,9 @@ def peer_benchmarks(
     peer_ids: set[str] = set()
     winning_peers: set[str] = set()
     latest: tuple[str, dict[str, Any], list[dict[str, Any]]] | None = None
+    latest_won: tuple[str, dict[str, Any], list[dict[str, Any]]] | None = None
     used_lobbies = 0
+    my_won_lobbies = 0
 
     for doc in lobbies:
         rows = doc.get("stats")
@@ -405,19 +414,36 @@ def peer_benchmarks(
                 dkey = RATIO_DENOM.get(field)
                 if dkey:
                     denom_sums[field] += row.get(dkey) or 0.0
+        # The spec's winners-only rule covers the PEER median and is silent on the
+        # player's own value, so filtering one side only compared a 2W-6L "you"
+        # against a 100%-win p50 -- the same blowout distortion the guard exists to
+        # remove, relocated to the other operand. It put survival % at 41st (below
+        # median) while your_rank_in_lobby said 1/9, best in the lobby, in the same
+        # object. Both sides now use wins for OUTCOME_LINKED.
+        i_won = winner is not None and mine.get("initial_team_number") == winner
+        if i_won:
+            my_won_lobbies += 1
         for field in PEER_FIELDS:
+            if field in OUTCOME_LINKED and not i_won:
+                continue
             value = _peer_value(mine, field)
             if value is not None:
                 my_vals[field].append(value)
         lobby_ts = parse_ts(doc.get("finished_at")) or ""
         if latest is None or lobby_ts > latest[0]:
             latest = (lobby_ts, mine, others)
+        # An outcome-linked percentile is now wins-vs-wins, so ranking the player
+        # inside a LOST lobby would contradict it the same way the asymmetry did.
+        if i_won and (latest_won is None or lobby_ts > latest_won[0]):
+            latest_won = (lobby_ts, mine, [o for o in others
+                                           if o.get("initial_team_number") == winner])
 
     out: dict[str, Any] = {
         "source": "/v2/matches/{id} - the other players in the player's own lobbies",
         "n_players": len(peer_ids),
         "n_lobbies": used_lobbies,
         "n_peers_winning": len(winning_peers),
+        "my_won_lobbies": my_won_lobbies,
         "teammates_excluded": len(teammate_ids),
         "omitted": {},
     }
@@ -425,6 +451,15 @@ def peer_benchmarks(
         n_lob = len(peer_lobbies[field])
         n_val = len(peer_vals[field])
         n_denom = denom_sums[field] if field in RATIO_DENOM else None
+        if field in OUTCOME_LINKED and my_won_lobbies < MIN_MY_WON_LOBBIES:
+            # Symmetry costs a benchmark when the player won almost nothing. That is
+            # the right trade: a 1-match "you" against 34 winning peers is not a
+            # comparison, and omitting says so where a percentile would not.
+            out["omitted"][field] = (
+                f"outcome-linked: the player won only {my_won_lobbies} sampled "
+                f"lobby/lobbies (need {MIN_MY_WON_LOBBIES} to compare wins to wins)"
+            )
+            continue
         if n_lob < MIN_PEER_LOBBIES:
             out["omitted"][field] = f"only {n_lob} lobbies contributed (need {MIN_PEER_LOBBIES})"
             continue
@@ -456,12 +491,19 @@ def peer_benchmarks(
             "unit": unit_for(field),
             "n_lobbies": n_lob,
             "n_peers": n_val,
+            # How many of the player's own matches "you" averages. For OUTCOME_LINKED
+            # this is won lobbies only, so it differs from n_lobbies and the renderer
+            # can say which sample each side of the comparison came from.
+            "n_my_matches": len(my_vals[field]),
             "lower_is_better": lower,
         }
         if n_denom is not None:
             entry["n_denom"] = int(n_denom)
-        if latest is not None:
-            entry["your_rank_in_lobby"] = _rank_in_lobby(latest[1], latest[2], field, lower)
+        ref = latest_won if field in OUTCOME_LINKED else latest
+        if ref is not None:
+            entry["your_rank_in_lobby"] = _rank_in_lobby(ref[1], ref[2], field, lower)
+            if field in OUTCOME_LINKED:
+                entry["rank_scope"] = "winning side of the most recent lobby you won"
         out[field] = entry
     return out
 
@@ -868,13 +910,31 @@ def per_map_block(rows: Sequence[Mapping[str, Any]]) -> tuple[dict[str, Any], di
 
 
 def round_score(row: Mapping[str, Any]) -> str | None:
+    """Player's score first, e.g. '11-13' for a loss.
+
+    max-min printed every one of the 14 losses in cob's window backwards: the two
+    `worst` rows rendered as 13-11 and 13-10, which read as wins next to a negative
+    rating, and invite "your rating dips aren't costing you matches" from two losses.
+    initial_team_number is already on the row, so orientation is recoverable; when it
+    is missing the score is dropped rather than guessed.
+    """
     scores = row.get("team_scores")
     if not isinstance(scores, list) or len(scores) != 2:
         return None
-    vals = [num(s, "score") for s in scores if isinstance(s, Mapping)]
-    if len(vals) != 2 or any(v is None for v in vals):
+    pairs = [
+        (num(s, "team_number"), num(s, "score"))
+        for s in scores if isinstance(s, Mapping)
+    ]
+    if len(pairs) != 2 or any(t is None or v is None for t, v in pairs):
         return None
-    return f"{int(max(vals))}-{int(min(vals))}"
+    mine = num(row, "initial_team_number")
+    if mine is None:
+        return None
+    ours = [v for t, v in pairs if t == mine]
+    theirs = [v for t, v in pairs if t != mine]
+    if len(ours) != 1 or len(theirs) != 1:
+        return None
+    return f"{int(ours[0])}-{int(theirs[0])}"
 
 
 def best_worst(rows: Sequence[Mapping[str, Any]]) -> tuple[list[dict], list[dict]]:
@@ -1172,6 +1232,15 @@ def aggregate(
         # renderer skips absent blocks; one guard is not enough.
         return out
 
+    # Counted, not assumed: see support_block. Over the window's rows only, so the
+    # numbers match the sample every other block describes.
+    out["unaggregated_fields"] = {
+        f: {
+            "n": len(window["rows"]),
+            "nonzero": sum(1 for r in window["rows"] if num(r, f)),
+        }
+        for f in UNAGGREGATED_FIELDS
+    }
     out["recent"] = recent_block(window)
     out["changed"] = changed_block(window["rows"])
     per_map, excluded = per_map_block(window["rows"])
@@ -1804,11 +1873,28 @@ def support_block(data: Mapping[str, Any]) -> str:
         if weak:
             lines.append("Weakest pillar(s) by percentile: " + ", ".join(weak) + ".")
 
+    # This was hardcoded as "dead fields (always 0 for every player):
+    # shots_hit_foe_head, flash_assist". It is true for the profile the tool was
+    # built against and FALSE for three of the four other profiles tested
+    # (flash_assist nonzero in 14-35 of 100 matches) and for 9 peer rows in the
+    # cached lobbies. An unconditional claim in the block the model grounds every
+    # confidence claim in has to be derived, not asserted -- so the counts come
+    # from aggregate() and the sentence adapts.
     lines.append(
         "The API has per-match totals only: no round timeline, no kill feed, no "
-        "coordinates, no positions. Dead fields (always 0 for every player): "
-        "shots_hit_foe_head, flash_assist."
+        "coordinates, no positions."
     )
+    unused = data.get("unaggregated_fields") or {}
+    if unused:
+        parts = [
+            f"{f} (0 in all {c['n']} matches)" if not c["nonzero"]
+            else f"{f} (nonzero in {c['nonzero']} of {c['n']} matches)"
+            for f, c in unused.items()
+        ]
+        lines.append(
+            "Present in the API but aggregated nowhere above, so no conclusion may "
+            "rest on them: " + ", ".join(parts) + "."
+        )
     return "\n".join(lines)
 
 

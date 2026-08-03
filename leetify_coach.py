@@ -1364,10 +1364,22 @@ def render_prompt(data: Mapping[str, Any]) -> str:
     if peers:
         add("")
         add(
-            f"=== VS PEERS IN YOUR OWN LOBBIES ({peers.get('n_players', 0)} players, "
-            f"{peers.get('n_lobbies', 0)} Premier matches, "
+            f"=== VS PEERS IN YOUR OWN LOBBIES ({peers.get('n_players', 0)} distinct "
+            f"players over {peers.get('n_lobbies', 0)} Premier matches, "
             f"{peers.get('teammates_excluded', 0)} regular teammates excluded) ==="
         )
+        # A player met in two lobbies contributes two observations, so the value count
+        # per stat exceeds the distinct-player count. Saying only "50 players" invites
+        # reading every median as a 50-value sample.
+        if stats:
+            counts = {e.get("n_peers") for e in stats.values() if e.get("n_peers")}
+            if counts:
+                lo, hi = min(counts), max(counts)
+                span = f"{lo}" if lo == hi else f"{lo}-{hi}"
+                add(
+                    f"(each median is over {span} peer values; a peer met in two "
+                    "lobbies contributes two)"
+                )
         if stats:
             # Width 13, not 9: "0.224/round" is 11 chars and at 9 the you/p50 columns
             # run together as "0.000/round0.224/round" -- two numbers read as one.

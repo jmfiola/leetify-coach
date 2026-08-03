@@ -430,3 +430,142 @@ def _rank_in_lobby(
     vals = [v for v in (_peer_value(o, field) for o in others) if v is not None]
     better = sum(1 for v in vals if ((v < you) if lower else (v > you)))
     return f"{better + 1}/{len(vals) + 1}"
+
+
+def http_get(client: Any, path: str, params: Mapping[str, str] | None = None) -> Any:
+    """GET and validate. Every branch here was a real failure during investigation."""
+    import httpx
+
+    url = f"{BASE_URL}{path}"
+    try:
+        resp = client.get(url, params=params)
+    except httpx.TimeoutException:
+        raise CoachError(f"timed out talking to {url}") from None
+    except httpx.HTTPError as exc:
+        raise CoachError(f"could not reach {url}: {exc}") from None
+
+    if resp.status_code >= 400:
+        # Bodies are plain text (`Not Found`, `Internal Server Error`). Never
+        # json.loads() one. A bogus match UUID returns 500, not 404.
+        raise CoachError(f"{resp.status_code} from {url}: {resp.text.strip()[:200]}")
+    try:
+        data = resp.json()
+    except ValueError:
+        raise CoachError(f"non-JSON 200 from {url}: {resp.text.strip()[:200]}") from None
+    # A missing identifier returns HTTP 200 with {"error": ...}. The matches
+    # endpoint returns a list, so a bare .get() would raise AttributeError.
+    if isinstance(data, dict) and "error" in data:
+        raise CoachError(f"API error from {url}: {data['error']}")
+    return data
+
+
+def cache_paths(cache_dir: Path, steam64: str) -> tuple[Path, Path]:
+    return (cache_dir / f"profile_{steam64}.json", cache_dir / f"matches_{steam64}.json")
+
+
+def peer_match_ids(
+    profile: Mapping[str, Any],
+    matches: Sequence[Mapping[str, Any]],
+    limit: int,
+) -> list[str]:
+    """The `limit` most recent Premier match ids, newest first.
+
+    rank_type lives only on profile.recent_matches, so the Premier set is taken
+    from there and intersected with the match array by id.
+    """
+    if limit <= 0:
+        return []
+    premier = {
+        str(m.get("id"))
+        for m in profile.get("recent_matches") or []
+        if isinstance(m, Mapping) and m.get("rank_type") == PREMIER
+    }
+    dated = [
+        (m.get("finished_at") or "", str(m.get("id")))
+        for m in matches
+        if isinstance(m, Mapping) and str(m.get("id")) in premier
+    ]
+    dated.sort(reverse=True)
+    return [mid for _ts, mid in dated[:limit]]
+
+
+def cmd_fetch(args: argparse.Namespace) -> int:
+    import httpx
+
+    cache_dir = Path(args.cache_dir)
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    steam64 = str(args.steam64_id)
+    profile_path, matches_path = cache_paths(cache_dir, steam64)
+    made = 0
+
+    def get(path: str, params: Mapping[str, str] | None, dest: Path, expect: type) -> Any:
+        """Fetch unless cached. Nothing is written unless the response validated,
+        so a failed fetch cannot poison a later `stats`."""
+        nonlocal made
+        if dest.exists() and not args.force:
+            return read_json(dest)
+        if made:
+            time.sleep(REQUEST_DELAY)   # slept only between requests actually made
+        with httpx.Client(
+            timeout=httpx.Timeout(10.0, connect=5.0),
+            headers={"User-Agent": USER_AGENT},
+            follow_redirects=True,
+        ) as client:
+            data = http_get(client, path, params)
+        made += 1
+        if not isinstance(data, expect):
+            raise CoachError(
+                f"{path} returned {type(data).__name__}, expected {expect.__name__}"
+            )
+        write_json_atomic(dest, data)
+        print(f"wrote {dest}")
+        return data
+
+    profile = get("/v3/profile", {"steam64_id": steam64}, profile_path, dict)
+    if profile.get("privacy_mode") != "public":
+        print(
+            f"warning: privacy_mode is {profile.get('privacy_mode')!r}; "
+            "stats may be incomplete",
+            file=sys.stderr,
+        )
+    matches = get("/v3/profile/matches", {"steam64_id": steam64}, matches_path, list)
+    if not matches:
+        raise CoachError("the match array is empty; nothing to coach on")
+
+    for mid in peer_match_ids(profile, matches, args.peers):
+        dest = cache_dir / f"match_{mid}.json"
+        try:
+            get(f"/v2/matches/{mid}", None, dest, dict)
+        except CoachError as exc:
+            # A peer lobby failing degrades benchmarks; it never blocks fetch.
+            print(f"warning: skipping peer lobby {mid}: {exc}", file=sys.stderr)
+    print(f"{made} request(s) made")
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="leetify", description=__doc__)
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    f = sub.add_parser("fetch", help="download profile, matches, and peer lobbies")
+    f.add_argument("--steam64-id", required=True)
+    f.add_argument("--cache-dir", default="cache")
+    f.add_argument("--peers", type=int, default=8, help="peer lobbies to sample; 0 disables")
+    f.add_argument("--force", action="store_true", help="refetch even on a cache hit")
+    f.set_defaults(func=cmd_fetch)
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    try:
+        return int(args.func(args))
+    except CoachError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        return 130
+
+
+if __name__ == "__main__":
+    sys.exit(main())

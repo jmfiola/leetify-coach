@@ -2195,6 +2195,34 @@ def support_block(data: Mapping[str, Any]) -> str:
                 "Weakest pillar(s) by percentile: "
                 + ", ".join(f"{k} {_ordinal(pillars[k]['value'])}" for k in weak) + "."
             )
+    # A player can have no pillar at or above 60 -- Taylan is aim 44 / positioning 48 /
+    # utility 59 -- and then the STRENGTH observation the templates REQUIRE has no
+    # source, so the writer picks a stat at random or invents a strength. The peer table
+    # is the other place a benchmark exists, so name the best-benchmarked rows instead.
+    if not [k for k, v in pillars.items() if v and v["value"] >= 60]:
+        peers = data.get("peers") or {}
+        rows = [
+            (v["percentile"], LABELS.get(k, k))
+            for k, v in peers.items()
+            if isinstance(v, dict) and "percentile" in v
+            # Teammate-dependent rows measure other people, so a "strength" built on one
+            # is a claim about the player's friends. The templates ban them outright.
+            and PLAYER_CONTROLLED.get(k) is not False
+        ]
+        top = sorted(rows, reverse=True)[:3]
+        if top:
+            lines.append(
+                "No skill pillar reaches the 60th percentile, so the required STRENGTH "
+                "observation has to come from the peer table. Best-benchmarked rows: "
+                + ", ".join(f"{label} {_ordinal(p)}" for p, label in top)
+                + ". Do not prescribe practice for whichever you pick."
+            )
+        else:
+            lines.append(
+                "No skill pillar reaches the 60th percentile and no peer row is "
+                "available, so nothing here supports a STRENGTH claim. Say in one line "
+                "that the data shows no benchmarked strength rather than inventing one."
+            )
 
     # This was hardcoded as "dead fields (always 0 for every player):
     # shots_hit_foe_head, flash_assist". It is true for the profile the tool was

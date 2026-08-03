@@ -3,5 +3,7 @@ __pycache__/
 *.pyc
 *.tmp
 cache/
+cache-*/
 insights.json
+insights-*.json
 uv.lock

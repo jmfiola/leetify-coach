@@ -151,6 +151,54 @@ RATIO_DENOM = {
 NOT_POOLED = DERIVED_FIELDS | {"counter_strafing_shots_good_ratio"}
 
 
+# The exact integer numerator for a pooled ratio, where the API carries one.
+#
+# Without this, pooling reconstructed the numerator from the PUBLISHED RATE
+# (rate/100 * denominator) -- and the API rounds its rates to 4 decimals, so the
+# reconstruction is off by up to half a unit in the last place per row. That is enough
+# to flip a rendered digit in 22 of the window/profile combinations tested, and one of
+# them printed a self-contradicting equation: "the traded-death rate is 56.3% = 90/160"
+# where 90/160 is 56.2%. The renderer shows that equation precisely so a model that
+# divides is handed the answer instead of being told not to divide, which only works if
+# the two sides agree. Summing counters the API already gives us exactly is both simpler
+# and right.
+POOLED_NUMER = {
+    "kd_ratio":                          "total_kills",
+    "rounds_survived_percentage":        "rounds_survived",
+    "traded_death_opportunity_rate":     "traded_death_opportunities",
+    "traded_deaths_success_percentage":  "traded_deaths_succeed",
+    "trade_kills_success_percentage":    "trade_kills_succeed",
+}
+
+
+def pooled_ratio(
+    rows: Sequence[Mapping[str, Any]], field: str
+) -> tuple[float | None, int, int]:
+    """Pooled value, its denominator total, and the row count it rests on.
+
+    Sums the API's own integer counters when POOLED_NUMER has the pair; otherwise
+    falls back to the published rate. Rows whose denominator is 0 are excluded --
+    the API reports those as a real 0 and they are undefined, not zero.
+    """
+    dkey = RATIO_DENOM.get(field)
+    if dkey is None:
+        return None, 0, 0
+    usable = [
+        r for r in rows if r.get(field) is not None and (r.get(dkey) or 0) > 0
+    ]
+    den = sum(r[dkey] for r in usable)
+    if not den:
+        return None, 0, 0
+    nkey = POOLED_NUMER.get(field)
+    scale = 100.0 if unit_for(field) == "pct" else 1.0
+    if nkey is not None and all(r.get(nkey) is not None for r in usable):
+        value = scale * sum(r[nkey] for r in usable) / den
+    else:
+        # The per-unit scale cancels here: sum(v * w) / sum(w) for any scale.
+        value = sum(r[field] * r[dkey] for r in usable) / den
+    return value, int(den), len(usable)
+
+
 # A denominator that normalize_row does not carry reads as None on every row, and the
 # zero-denominator guards then reject EVERY row rather than the undefined ones -- the
 # stat silently becomes "n/a" instead of slightly wrong. Adding the counter-strafe entry
@@ -961,15 +1009,7 @@ def recent_block(window: Mapping[str, Any]) -> dict[str, Any]:
             # while render_prompt printed 35.7 from the chain sums -- two numbers for
             # one stat in one file. Pooling also stops a 9-round blowout with 5 deaths
             # from weighting as heavily as a 30-round game with 25.
-            dkey = RATIO_DENOM[field]
-            usable = [
-                r for r in rows
-                if r.get(field) is not None and (r.get(dkey) or 0) > 0
-            ]
-            den = sum(r[dkey] for r in usable)
-            # field is a percentage of dkey, so numerator = rate/100 * denominator.
-            value = 100.0 * sum(r[field] / 100.0 * r[dkey] for r in usable) / den if den else None
-            n = len(usable)
+            value, _den, n = pooled_ratio(rows, field)
         else:
             # An undefined per-match ratio arrives from the API as a real 0, and num()'s
             # "never a fake zero" rule cannot catch it because the API supplied the zero.
@@ -994,16 +1034,12 @@ def recent_block(window: Mapping[str, Any]) -> dict[str, Any]:
         # which is which. Pooling silently instead would contradict verification step 2.
         dk = poolable_denom(field)
         if dk:
-            usable = [r for r in rows if r.get(field) is not None and (r.get(dk) or 0) > 0]
-            den = sum(r[dk] for r in usable)
-            if den:
-                # The per-unit scale cancels: scale * sum(v/scale * w) / sum(w) is
-                # sum(v * w) / sum(w) for any scale, so it never needed to be here.
-                pooled = sum(r[field] * r[dk] for r in usable) / den
+            pooled, den, _n = pooled_ratio(rows, field)
+            if pooled is not None:
                 entry["mean_is_per_match_average"] = True
                 entry["pooled"] = round(pooled, 4)
                 entry["pooled_denominator"] = dk
-                entry["pooled_denominator_total"] = int(den)
+                entry["pooled_denominator_total"] = den
         if field in LOWER_IS_BETTER:
             entry["lower_is_better"] = True
         if field in PLAYER_CONTROLLED:
@@ -1287,23 +1323,17 @@ def changed_block(rows: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
             # 36.76 -> 34.84 (delta -1.92), twice the magnitude. The band has to
             # be computed on the number the prompt actually shows.
             dkey = RATIO_DENOM[field]
+            nkey = POOLED_NUMER[field]
 
-            def half_value(group: Sequence[Mapping[str, Any]], f: str = field,
-                           dk: str = dkey) -> float | None:
-                usable = [
-                    g for g in group
-                    if g.get(f) is not None and (g.get(dk) or 0) > 0
-                ]
-                den = sum(g[dk] for g in usable)
-                return (
-                    100.0 * sum(g[f] / 100.0 * g[dk] for g in usable) / den
-                    if den else None
-                )
+            def half_value(group: Sequence[Mapping[str, Any]], f: str = field) -> float | None:
+                return pooled_ratio(group, f)[0]
             # _pool_mean sums numerators over weights, so the numerator must be the
-            # field's own numerator (rate/100 * denominator), not the rate.
+            # field's own numerator -- the API's exact integer counter, matching
+            # pooled_ratio, so the band describes the number the prompt shows.
             pool = [
-                (r[field] / 100.0 * r[dkey] * 100.0, r[dkey]) for r in rows
+                (100.0 * r[nkey], r[dkey]) for r in rows
                 if r.get(field) is not None and (r.get(dkey) or 0) > 0
+                and r.get(nkey) is not None
             ]
         else:
             # A ratio whose denominator is 0 arrives as a real 0 from the API; excluding

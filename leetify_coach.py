@@ -1,0 +1,432 @@
+"""leetify-coach — CS2 coaching observations from Leetify's public API.
+
+One flat module by design. Aggregation functions are pure (dicts in, dicts out)
+so every number can be re-derived from a REPL against the cache.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import random
+import shutil
+import statistics
+import subprocess
+import sys
+import time
+from collections.abc import Iterable, Mapping, Sequence
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+BASE_URL = "https://api-public.cs-prod.leetify.com"
+USER_AGENT = "leetify-coach/0.1"
+REQUEST_DELAY = 1.0          # no rate-limit headers exist; a fixed delay is the only option
+PREMIER = 11                 # rank_type; 12 is Competitive, a different 0-9 scale
+
+# Permutation band: 2000 shuffles, fixed seed. See "Spec deviations" in the plan --
+# at the spec's 200 shuffles the band straddles the reaction_time delta and the
+# verdict flips with the seed.
+PERM_SHUFFLES = 2000
+PERM_SEED = 20260802
+
+# api name -> (canonical name, unit, scale). The rename and the rescale are the
+# same operation; splitting them across two tables lets the pairs drift apart.
+MATCH_FIELDS: dict[str, tuple[str, str | None, float]] = {
+    "leetify_rating":                    ("leetify_rating",  "delta", 1),
+    "preaim":                            ("preaim",          "deg",   1),
+    "reaction_time":                     ("reaction_time",   "ms",    1000),
+    "accuracy":                          ("accuracy",        "pct",   100),
+    "accuracy_enemy_spotted":            ("accuracy_enemy_spotted", "pct", 100),
+    "accuracy_head":                     ("head_accuracy_pct", "pct", 100),
+    "spray_accuracy":                    ("spray_accuracy",  "pct",   100),
+    "counter_strafing_shots_good_ratio": ("counter_strafing_shots_good_ratio", "pct", 100),
+    "kd_ratio":                          ("kd_ratio",        None,    1),
+    "dpr":                               ("adr",             "adr",   1),
+    "utility_on_death_avg":              ("utility_on_death_avg", "usd", 1),
+    "trade_kills_success_percentage":    ("trade_kills_success_percentage", "pct", 100),
+    "traded_deaths_success_percentage":  ("traded_deaths_success_percentage", "pct", 100),
+    "rounds_survived_percentage":        ("rounds_survived_percentage", "pct", 100),
+}
+
+# Summed and divided by rounds, never averaged per match: rounds_count is 9-30, so
+# an unweighted per-match mean lets a 9-round blowout count as much as an overtime.
+COUNT_FIELDS = ["flashbang_thrown", "he_thrown", "molotov_thrown", "smoke_thrown"]
+
+# Integer counters carried through verbatim for the trade chain, HS%, and rates.
+RAW_FIELDS = [
+    "rounds_count", "rounds_won", "rounds_survived",
+    "total_kills", "total_deaths", "total_hs_kills",
+    "traded_death_opportunities", "traded_death_attempts", "traded_deaths_succeed",
+    "trade_kill_opportunities", "trade_kill_attempts", "trade_kills_succeed",
+]
+
+ROLLING_RENAMES = {                      # trap 4: the rolling block spells these differently
+    "counter_strafing_good_shots_ratio": "counter_strafing_shots_good_ratio",
+    "reaction_time_ms": "reaction_time",
+}
+
+DERIVED_FIELDS = {"traded_death_opportunity_rate"}
+
+COACHING_FIELDS = [
+    "leetify_rating",
+    "preaim", "reaction_time", "head_accuracy_pct", "spray_accuracy",
+    "counter_strafing_shots_good_ratio",
+    "kd_ratio", "adr",
+    "flashbang_thrown", "he_thrown", "molotov_thrown", "smoke_thrown",
+    "utility_on_death_avg",
+    "trade_kills_success_percentage", "traded_deaths_success_percentage",
+    "traded_death_opportunity_rate",
+]
+LOWER_IS_BETTER = {"preaim", "reaction_time", "utility_on_death_avg"}
+PLAYER_CONTROLLED = {                    # false = depends on teammates
+    "traded_deaths_success_percentage": False,
+    "trade_kills_success_percentage":   False,
+}
+
+# rounds_survived_percentage is not a coaching field (r=+0.84 with kd_ratio -- same
+# axis twice) but stays available for peer comparison.
+PEER_FIELDS = COACHING_FIELDS + ["rounds_survived_percentage"]
+
+# These rise in matches you win, so their medians must be taken over winning peers
+# only. The one cached lobby is 13-0: all five losers survived 0% of rounds, which
+# drags a pooled median to a loss artifact.
+OUTCOME_LINKED = {
+    "rounds_survived_percentage", "kd_ratio", "utility_on_death_avg",
+    "traded_death_opportunity_rate", "traded_deaths_success_percentage",
+}
+
+# stat -> the raw counter its denominator sums over, for MIN_PEER_DENOM.
+RATIO_DENOM = {
+    "kd_ratio":                          "total_deaths",
+    "rounds_survived_percentage":        "rounds_count",
+    "traded_death_opportunity_rate":     "total_deaths",
+    "traded_deaths_success_percentage":  "traded_death_opportunities",
+    "trade_kills_success_percentage":    "trade_kill_opportunities",
+}
+
+MIN_MAP_MATCHES   = 3
+MIN_PEER_DENOM    = 20
+MIN_PEER_LOBBIES  = 4    # spec: skip a stat if fewer than 4 lobbies contributed
+MIN_PEER_VALUES   = 10   # gap 4: 4 lobbies can still contribute only 3 peers
+
+LABELS = {                          # display names differ from field names
+    "leetify_rating": "rating",
+    "preaim": "preaim",
+    "reaction_time": "reaction",
+    "head_accuracy_pct": "head-acc",
+    "spray_accuracy": "spray",
+    "counter_strafing_shots_good_ratio": "counter-strafe",
+    "kd_ratio": "K/D",
+    "adr": "ADR",
+    "flashbang_thrown": "flashes",
+    "he_thrown": "HE",
+    "molotov_thrown": "molotov",
+    "smoke_thrown": "smokes",
+    "utility_on_death_avg": "unthrown-on-death",
+    "trade_kills_success_percentage": "trade kills",
+    "traded_deaths_success_percentage": "traded-death rate",
+    "traded_death_opportunity_rate": "tradeable-death share",
+    "rounds_survived_percentage": "survival %",
+}
+
+# Gap 2: the calibration line is derived from ranks.premier, never hardcoded.
+PREMIER_BANDS = [
+    (30000, "top fraction of a percent -- effectively semi-pro"),
+    (25000, "roughly top 1% -- a very strong ranked player"),
+    (20000, "roughly top 2% -- a very strong ranked player"),
+    (15000, "roughly top 4% -- a strong ranked player, not a pro"),
+    (10000, "roughly top 10% -- a solid ranked player, not a pro"),
+    (5000,  "around the middle of the Premier playerbase"),
+    (0,     "in the lower half of the Premier playerbase"),
+]
+
+
+class CoachError(Exception):
+    """Fatal but expected: printed as one line, exit 1, never a traceback."""
+
+
+def num(d: Any, key: str) -> float | None:
+    """Safe getter. None for missing, null, or non-numeric -- never 0.
+
+    A fake zero drags an average toward a wrong conclusion. Cannot distinguish a
+    typo'd key from a null field; assert_field_names() covers that.
+    """
+    if not isinstance(d, Mapping):
+        return None
+    v = d.get(key)
+    if isinstance(v, bool) or not isinstance(v, (int, float)):
+        return None
+    return float(v)
+
+
+def mean(vals: Iterable[float | None]) -> float | None:
+    """None on an empty list -- does not divide.
+
+    Without this, a field null across the window raises ZeroDivisionError, and so
+    does a field null across only the older half. The guard lives here, once.
+    """
+    clean = [v for v in vals if v is not None]
+    return statistics.fmean(clean) if clean else None
+
+
+def median(vals: Iterable[float | None]) -> float | None:
+    clean = [v for v in vals if v is not None]
+    return statistics.median(clean) if clean else None
+
+
+def unit_for(field: str) -> str | None:
+    for canon, unit, _scale in MATCH_FIELDS.values():
+        if canon == field:
+            return unit
+    if field in COUNT_FIELDS:
+        return "per_round"
+    if field == "traded_death_opportunity_rate":
+        return "pct"
+    return None
+
+
+def read_json(path: Path) -> Any:
+    try:
+        with path.open(encoding="utf-8") as fh:
+            return json.load(fh)
+    except FileNotFoundError:
+        raise CoachError(f"cache file {path} not found; run `leetify fetch` first") from None
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        raise CoachError(
+            f"cache file {path} is unreadable; run `leetify fetch --force`"
+        ) from None
+
+
+def write_json_atomic(path: Path, data: Any) -> None:
+    """Write via <path>.tmp + os.replace so a killed run cannot truncate a file."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    with tmp.open("w", encoding="utf-8") as fh:
+        json.dump(data, fh, indent=2, sort_keys=False)
+        fh.write("\n")
+    os.replace(tmp, path)
+
+
+def iso(dt: datetime) -> str:
+    return dt.astimezone(UTC).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+
+
+def normalize_row(row: Mapping[str, Any]) -> dict[str, Any]:
+    """One player's per-match stats -> canonical names and units.
+
+    Keyed by endpoint, not by bare field name: rolling `spray_accuracy` is already
+    39.82 while per-match is 0.80, so one shared name-keyed table would render it
+    as 3982%.
+    """
+    out: dict[str, Any] = {}
+    for api_name, (canon, _unit, scale) in MATCH_FIELDS.items():
+        v = num(row, api_name)
+        out[canon] = None if v is None else v * scale
+    for f in COUNT_FIELDS + RAW_FIELDS:
+        out[f] = num(row, f)
+    out["steam64_id"] = str(row.get("steam64_id") or "")
+    out["name"] = row.get("name")
+    out["initial_team_number"] = row.get("initial_team_number")
+
+    deaths = out.get("total_deaths")
+    opp = out.get("traded_death_opportunities")
+    out["traded_death_opportunity_rate"] = (
+        100.0 * opp / deaths if deaths and opp is not None else None
+    )
+    kills, hs = out.get("total_kills"), out.get("total_hs_kills")
+    out["hs_pct"] = 100.0 * hs / kills if kills and hs is not None else None
+    return out
+
+
+def normalize_rolling(stats: Mapping[str, Any] | None) -> dict[str, float | None]:
+    """Rolling values arrive already in canonical units -- renames only, no scaling."""
+    out: dict[str, float | None] = {}
+    for key, value in (stats or {}).items():
+        canon = ROLLING_RENAMES.get(key, key)
+        out[canon] = num(stats, key) if isinstance(value, (int, float)) else None
+    return out
+
+
+def assert_tables_total() -> None:
+    """Every coaching field must be reachable. The failure mode is silence."""
+    canon = {c for c, _u, _s in MATCH_FIELDS.values()}
+    for field in COACHING_FIELDS:
+        if field not in canon and field not in COUNT_FIELDS and field not in DERIVED_FIELDS:
+            raise CoachError(
+                f"COACHING_FIELDS contains {field!r}, which is not a canonical name in "
+                "MATCH_FIELDS, not in COUNT_FIELDS, and not derived"
+            )
+
+
+def assert_field_names(rows: Sequence[Mapping[str, Any]]) -> None:
+    """Every API field the tool reads must exist in at least one cached match.
+
+    num() cannot catch a typo: a missing key and a null field look identical. A
+    field present-but-null everywhere is legitimate and handled by mean() -> None.
+    """
+    seen: set[str] = set()
+    for row in rows:
+        if isinstance(row, Mapping):
+            seen.update(row)
+    for name in list(MATCH_FIELDS) + COUNT_FIELDS + RAW_FIELDS:
+        if name not in seen:
+            raise CoachError(
+                f"field {name!r} appears in no cached match -- the name is wrong or the "
+                "API changed; fix the table rather than emitting a stat built on nulls"
+            )
+
+
+def winning_team(doc: Mapping[str, Any]) -> int | None:
+    """Team number with the higher score; None on a tie or malformed scores."""
+    scores = doc.get("team_scores")
+    if not isinstance(scores, list) or len(scores) != 2:
+        return None
+    pairs = [(num(s, "score"), s.get("team_number")) for s in scores if isinstance(s, Mapping)]
+    if len(pairs) != 2 or any(p[0] is None for p in pairs):
+        return None
+    if pairs[0][0] == pairs[1][0]:
+        return None
+    return max(pairs)[1]
+
+
+def peer_benchmarks(
+    lobbies: Sequence[Mapping[str, Any]],
+    me_id: str,
+    teammate_ids: set[str],
+) -> dict[str, Any]:
+    """Median peer values from the player's own lobbies -- the only benchmark that exists.
+
+    Guards, all three from the spec plus MIN_PEER_VALUES from gap 4:
+      * the 5 recent_teammates are excluded (they appear in 35-74 of 100 matches,
+        so they are not an independent reference class);
+      * outcome-linked stats are median'd over winning-team peers only;
+      * a stat is omitted unless >=MIN_PEER_LOBBIES lobbies and >=MIN_PEER_VALUES
+        peers contributed, and for ratio stats unless the denominator sums to
+        >=MIN_PEER_DENOM. Every omission is recorded with its reason.
+    """
+    peer_vals: dict[str, list[float]] = {f: [] for f in PEER_FIELDS}
+    peer_lobbies: dict[str, set[str]] = {f: set() for f in PEER_FIELDS}
+    denom_sums: dict[str, float] = {f: 0.0 for f in PEER_FIELDS}
+    my_vals: dict[str, list[float]] = {f: [] for f in PEER_FIELDS}
+    peer_ids: set[str] = set()
+    winning_peers: set[str] = set()
+    latest: tuple[str, dict[str, Any], list[dict[str, Any]]] | None = None
+    used_lobbies = 0
+
+    for doc in lobbies:
+        rows = doc.get("stats")
+        if not isinstance(rows, list) or not rows:
+            continue
+        lobby_id = str(doc.get("id") or "")
+        winner = winning_team(doc)
+        mine = next(
+            (normalize_row(r) for r in rows
+             if isinstance(r, Mapping) and str(r.get("steam64_id") or "") == me_id),
+            None,
+        )
+        if mine is None:
+            continue
+        used_lobbies += 1
+        others: list[dict[str, Any]] = []
+        for raw in rows:
+            if not isinstance(raw, Mapping):
+                continue
+            pid = str(raw.get("steam64_id") or "")
+            if not pid or pid == me_id or pid in teammate_ids:
+                continue
+            row = normalize_row(raw)
+            others.append(row)
+            peer_ids.add(pid)
+            won = winner is not None and row.get("initial_team_number") == winner
+            if won:
+                winning_peers.add(pid)
+            for field in PEER_FIELDS:
+                if field in OUTCOME_LINKED and not won:
+                    continue
+                value = _peer_value(row, field)
+                if value is None:
+                    continue
+                peer_vals[field].append(value)
+                peer_lobbies[field].add(lobby_id)
+                dkey = RATIO_DENOM.get(field)
+                if dkey:
+                    denom_sums[field] += row.get(dkey) or 0.0
+        for field in PEER_FIELDS:
+            value = _peer_value(mine, field)
+            if value is not None:
+                my_vals[field].append(value)
+        if latest is None or (doc.get("finished_at") or "") > (latest[0] or ""):
+            latest = (doc.get("finished_at") or "", mine, others)
+
+    out: dict[str, Any] = {
+        "source": "/v2/matches/{id} - the other players in the player's own lobbies",
+        "n_players": len(peer_ids),
+        "n_lobbies": used_lobbies,
+        "n_peers_winning": len(winning_peers),
+        "teammates_excluded": len(teammate_ids),
+        "omitted": {},
+    }
+    for field in PEER_FIELDS:
+        n_lob = len(peer_lobbies[field])
+        n_val = len(peer_vals[field])
+        n_denom = denom_sums[field] if field in RATIO_DENOM else None
+        if n_lob < MIN_PEER_LOBBIES:
+            out["omitted"][field] = f"only {n_lob} lobbies contributed (need {MIN_PEER_LOBBIES})"
+            continue
+        if n_val < MIN_PEER_VALUES:
+            out["omitted"][field] = f"only {n_val} peer values (need {MIN_PEER_VALUES})"
+            continue
+        if n_denom is not None and n_denom < MIN_PEER_DENOM:
+            out["omitted"][field] = (
+                f"denominator {RATIO_DENOM[field]} sums to {int(n_denom)} "
+                f"(need {MIN_PEER_DENOM})"
+            )
+            continue
+        you = mean(my_vals[field])
+        p50 = median(peer_vals[field])
+        if you is None or p50 is None:
+            out["omitted"][field] = "no value for this player"
+            continue
+        lower = field in LOWER_IS_BETTER
+        beaten = sum(1 for v in peer_vals[field] if ((v > you) if lower else (v < you)))
+        entry: dict[str, Any] = {
+            "you": round(you, 4),
+            "p50": round(p50, 4),
+            "percentile": round(100.0 * beaten / n_val, 1),
+            "unit": unit_for(field),
+            "n_lobbies": n_lob,
+            "n_peers": n_val,
+            "lower_is_better": lower,
+        }
+        if n_denom is not None:
+            entry["n_denom"] = int(n_denom)
+        if latest is not None:
+            entry["your_rank_in_lobby"] = _rank_in_lobby(latest[1], latest[2], field, lower)
+        out[field] = entry
+    return out
+
+
+def _peer_value(row: Mapping[str, Any], field: str) -> float | None:
+    """Count fields become per-round rates; everything else is already canonical."""
+    if field in COUNT_FIELDS:
+        rounds = row.get("rounds_count")
+        thrown = row.get(field)
+        return thrown / rounds if rounds and thrown is not None else None
+    return row.get(field)
+
+
+def _rank_in_lobby(
+    mine: Mapping[str, Any],
+    others: Sequence[Mapping[str, Any]],
+    field: str,
+    lower: bool,
+) -> str | None:
+    """1-based rank among the players with a value, e.g. '2/10'."""
+    you = _peer_value(mine, field)
+    if you is None:
+        return None
+    vals = [v for v in (_peer_value(o, field) for o in others) if v is not None]
+    better = sum(1 for v in vals if ((v < you) if lower else (v > you)))
+    return f"{better + 1}/{len(vals) + 1}"

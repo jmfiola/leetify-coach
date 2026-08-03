@@ -1322,7 +1322,11 @@ def render_prompt(data: Mapping[str, Any]) -> str:
         d_, o_, a_, s_ = (
             chain.get(k) or 0 for k in ("deaths", "opportunities", "attempts", "succeed")
         )
-        if d_ and o_:
+        # succeed <= attempts <= opportunities <= deaths holds by construction. When it
+        # does not, the source data is broken and every ratio over it is meaningless:
+        # a deaths total of 4 against 145 opportunities rendered "3625.0%" and then
+        # called it an upper bound on a share that cannot exceed 100%.
+        if d_ and o_ and s_ <= a_ <= o_ <= d_:
             add(
                 f"trading  of {d_:,} deaths, {o_:,} were tradeable "
                 f"({100.0 * o_ / d_:.1f}%) <- YOUR positioning"
@@ -1335,6 +1339,12 @@ def render_prompt(data: Mapping[str, Any]) -> str:
             add(
                 f"         ({100.0 * o_ / d_:.1f}% is an upper bound: clutch and last-man "
                 "deaths are untradeable by construction)"
+            )
+        elif d_ or o_ or a_ or s_:
+            add(
+                f"trading  the trade chain is inconsistent (deaths {d_:,}, tradeable "
+                f"{o_:,}, attempted {a_:,}, won {s_:,}); no trade rate can be computed "
+                "from it. Say nothing about trading or positioning."
             )
         add(f"         trade kills {g('trade_kills_success_percentage')}")
         op = rolling.get("opening") or {}

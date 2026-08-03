@@ -350,6 +350,27 @@ def assert_field_names(rows: Sequence[Mapping[str, Any]]) -> None:
             )
 
 
+# Read from profile.stats by rolling_block. Trap 4 is that this endpoint spells
+# things differently from the match endpoint, and these four were unguarded:
+# renaming them all dropped the entry line out of the prompt with no warning and no
+# error, which is the same silent-null failure assert_field_names exists to prevent.
+ROLLING_READS = [
+    "ct_opening_duel_success_percentage", "t_opening_duel_success_percentage",
+    "ct_opening_aggression_success_rate", "t_opening_aggression_success_rate",
+]
+
+
+def check_rolling_names(stats: Any) -> list[str]:
+    """Rolling keys the tool reads that are absent. Warns; does not raise.
+
+    A missing rolling key costs one informational line, where a missing per-match
+    field corrupts an aggregate -- so this degrades loudly instead of halting.
+    """
+    if not isinstance(stats, Mapping):
+        return []
+    return [name for name in ROLLING_READS if name not in stats]
+
+
 def winning_team(doc: Mapping[str, Any]) -> int | None:
     """Team number with the higher score; None on a tie or malformed scores."""
     scores = doc.get("team_scores")
@@ -1276,6 +1297,13 @@ def aggregate(
     # trivially "missing", and reporting that as a naming bug hides the real problem.
     if rows_for_names:
         assert_field_names(rows_for_names)
+    missing_rolling = check_rolling_names(profile.get("stats"))
+    if missing_rolling:
+        print(
+            "warning: rolling field(s) absent from profile.stats, so the entry block "
+            f"is omitted: {', '.join(missing_rolling)}",
+            file=sys.stderr,
+        )
 
     window = build_window(profile, matches, last)
     me = str(profile.get("steam64_id") or "")
@@ -2030,12 +2058,32 @@ def run_claude(prompt: str, model: str | None) -> str:
 
 def cmd_insights(args: argparse.Namespace) -> int:
     path = Path(args.insights)
-    data = read_json(path)
+    # Not read_json: its message names `leetify fetch --force`, which is the remedy for
+    # a bad CACHE file. This path is an insights file, and re-fetching would not
+    # rewrite it -- `leetify stats` would.
+    try:
+        with path.open(encoding="utf-8") as fh:
+            data = json.load(fh)
+    except FileNotFoundError:
+        raise CoachError(f"{path} not found; run `leetify stats` first") from None
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        raise CoachError(f"{path} is unreadable; re-run `leetify stats`") from None
     if not isinstance(data, dict):
         raise CoachError(f"{path} is unparseable; re-run `leetify stats`")
     if not data.get("window", {}).get("size"):
-        raise CoachError(
-            f"{path} has an empty window; re-run `leetify stats` with a wider --last"
+        # render_prompt has a NO MATCH DATA branch for exactly this, but raising here
+        # made it unreachable, so a profile with no visible matches produced an error
+        # instead of an honest "no data" report. --allow-empty asks for that report; the
+        # default still refuses, because an accidental empty window should not silently
+        # spend a claude call on a prompt with nothing in it.
+        if not args.allow_empty:
+            raise CoachError(
+                f"{path} has an empty window; re-run `leetify stats` with a wider "
+                "--last, or pass --allow-empty to write a no-data report"
+            )
+        print(
+            "warning: window is empty; rendering a no-data report",
+            file=sys.stderr,
         )
     prompt = build_full_prompt(data, args.report)
     if len(prompt) < 200:
@@ -2079,6 +2127,10 @@ def build_parser() -> argparse.ArgumentParser:
     i.add_argument("--model", default=None)
     i.add_argument("--report", action="store_true", help="long-form written report")
     i.add_argument("--out", default=None, help="write the response here instead of stdout")
+    i.add_argument(
+        "--allow-empty", action="store_true",
+        help="render a no-data report when the window is empty instead of erroring",
+    )
     i.set_defaults(func=cmd_insights)
     return parser
 

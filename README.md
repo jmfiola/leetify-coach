@@ -149,7 +149,18 @@ recent form. The count and the exclusions are both printed.
 - **Noise band before any claim about change.** Halves of the window are compared
   against a band from 2,000 permutations, and the count of out-of-band stats is set
   against how many that many comparisons throws up by chance, so a null result reads as
-  a null result.
+  a null result. Each shuffle is cut where the data actually splits rather than 50/50 —
+  a stat whose zero-denominator rows land unevenly gives a real 9-vs-14 comparison, and
+  a band computed on a fictional 11-vs-12 came out up to 17.7% too tight in testing.
+- **Both elo figures, never one.** The trajectory spans months while every stat it sits
+  beside spans the match window, so the block states the long delta and the within-window
+  delta together. cob is `+4,031` over 56 rated games and `-464` over the 21 inside the
+  window; printing only the first reads as "climbing right now."
+- **A negative counter is corrupt, not small.** Every rounds/kills/deaths/grenade field
+  is an event counter, so a negative one is dropped to `None` at normalization. This was
+  the only corruption that produced a confident wrong number instead of a traceback: a
+  `rounds_count` of `-364` printed as `'rounds': -364` and subtracted itself out of every
+  per-round denominator.
 
 ## What this deliberately does not do
 
@@ -163,7 +174,7 @@ recent form. The count and the exclusions are both printed.
 - **No `--since` flag and no history diff.** There is no stored series to diff against;
   the noise band over a single window is the honest version of "what changed."
 - **No test suite.** Verification is a fixed sequence of commands run against a real
-  cache with pinned expected numbers (preaim 9.80°, K/D 1.39, the 1038/358/323/153
+  cache with 20 pinned expected numbers (preaim 9.80°, K/D 1.39, the 1038/358/323/153
   trade chain, and the rest). A unit test over mocked data would not have caught the
   unit-normalization and windowing traps that this catches.
 - **No fabricated statistics.** No p-values, correlation coefficients, confidence

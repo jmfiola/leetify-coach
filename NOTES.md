@@ -164,8 +164,13 @@ Competitive, and `de_vertigo`'s 7 are 100% Competitive. Filter to `rank_type == 
 
 **`recent_matches[].rank` holds the elo trajectory** — 8231 → 12262 over 56
 rated Premier games, peak 13843. The 17 Premier matches with `rank: 0`
-(placement/unrated) must be excluded or the delta is nonsense. This is the only
-trend in the dataset with a real effect size.
+(placement/unrated) must be excluded or the delta is nonsense. This is the
+largest movement in the dataset — and the widest: it spans 2026-04-21 →
+2026-08-01, while the stats window is the last two weeks. Inside that window the
+same player is **−464 over 21 rated games**, and Eric is −120 over 26 against a
+long-run +1,046. So "+4,031, trust it over any per-stat comparison" points at a
+climb that mostly predates every stat it is quoted beside. Both figures are real;
+they answer different questions and have to be printed together.
 
 **No opening-duel or clutch data per match.** Those exist only in the
 `/v3/profile` rolling block. Per-match trading data is the closest proxy.

@@ -119,7 +119,10 @@ all 10. The 66 fields:
 - **Trading**: `trade_kill_opportunities`, `trade_kill_attempts`,
   `trade_kills_succeed`, `trade_kill_attempts_percentage`,
   `trade_kills_success_percentage`, `trade_kill_opportunities_per_round`, and
-  the five mirrored `traded_death_*` fields
+  the six mirrored `traded_death*` fields (`traded_death_attempts`,
+  `traded_death_attempts_percentage`, `traded_death_opportunities`,
+  `traded_deaths_opportunities_per_round`, `traded_deaths_succeed`,
+  `traded_deaths_success_percentage` — note the singular/plural split)
 - **Survival/context**: `rounds_count`, `rounds_won`, `rounds_lost`,
   `rounds_survived`, `rounds_survived_percentage`, `initial_team_number`,
   `steam64_id`, `name`
@@ -184,7 +187,12 @@ real (15:15 overtime draws), so don't assume binary.
 
 ## Fields worth using for coaching
 
-Sanity-checked aggregates over my 100 matches:
+Sanity-checked aggregates over my 100 matches — every figure below is a per-match
+mean over those matches, **not** a value copied from the `/v3/profile` rolling
+block. Three rows here were originally the rolling values (spray 39.8,
+counter-strafe 86.9, trade kills 51.7 against the 44.1 / 88.0 / 50.6 the matches
+actually give), which is the same endpoint-mixing trap the unit table above warns
+about — landing in the very table meant to be ground truth.
 
 | Signal | My value | Why it's useful |
 |---|---|---|
@@ -192,11 +200,11 @@ Sanity-checked aggregates over my 100 matches:
 | `preaim` | avg 10.36° | Crosshair placement; lower is better |
 | `reaction_time` | avg 647 ms | Compare to lobby peers, not a fixed benchmark |
 | `accuracy_head` | 10.6% per shot | Aim consistency (HS% of kills is 27.2%, separate stat) |
-| `spray_accuracy`, `counter_strafing_shots_good_ratio` | 39.8 / 86.9 | Specific mechanical drills |
+| `spray_accuracy`, `counter_strafing_shots_good_ratio` | 44.1 / 88.0 | Specific mechanical drills |
 | `flashbang_thrown` | 39 in 1520 Premier rounds | Barely flashes; 5 enemies blinded vs 14 teammates |
 | `utility_on_death_avg` | avg 349 | Matches the `utility` rating of 12.26/100, but see below |
 | `traded_death_opportunities` | 358 of 1038 deaths | The one trade figure the player controls |
-| `trade_kills_success_percentage` | 51.7 | Teamplay positioning |
+| `trade_kills_success_percentage` | 50.6 | The player's own duel off a teammate's death |
 | `rounds_survived_percentage` | — | Over/under-aggression signal (r=+0.84 with K/D — same axis) |
 | `multi3k`–`multi5k` | 1 total 5k | Impact rounds |
 | per-map `leetify_rating` | — | Map pick/ban guidance |
@@ -245,9 +253,10 @@ Three of these mislead at face value:
 - **The two rates also have different denominators**, which matters because only
   one of them appears in the trade chain. `traded_deaths_success_percentage` runs
   over `traded_death_attempts` (133 for cob at 28 matches, printed in the chain);
-  `trade_kills_success_percentage` runs over `trade_kill_attempts` (191, printed
-  nowhere else). Multiplying the trade-kill rate by the visible 133 gives 68
-  against a true 102.
+  `trade_kills_success_percentage` runs over `trade_kill_attempts` (191). Multiplying
+  the trade-kill rate by the visible 133 gives 68 against a true 102, which is why
+  the prompt now prints both denominators explicitly (`trade kills 53.4% = 102/191`)
+  rather than leaving 191 to be inferred from the only count on screen.
 - **The CT/T rating gap is not real.** Paired over 100 matches: mean diff
   +0.0055, sd 0.1065, 95% CI [−0.0153, +0.0264]. Noise ~20× the signal. A
   labeled side split yields a confident fictional observation.

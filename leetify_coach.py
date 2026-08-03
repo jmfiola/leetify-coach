@@ -121,14 +121,18 @@ OUTCOME_LINKED = {
 # stat -> the raw counter its denominator sums over. Used for the MIN_PEER_DENOM floor
 # and, for everything except DERIVED_FIELDS, for the pooled figure alongside the mean.
 #
-# Every entry was checked row by row over every cached profile (4 distinct profiles,
-# 400 match rows), comparing at the 4 decimals the API rounds its rates to:
+# Every entry was checked row by row over every cached profile, comparing at the
+# precision the API actually publishes that rate to -- which is NOT the same for all of
+# them, and assuming 4dp for all six makes two correct denominators look broken:
 #   kd_ratio                         == total_kills/total_deaths
+#       2dp, round-half-up: 280/280. At 4dp only 68/280, because 5/8 ships as 0.63.
 #   rounds_survived_percentage       == rounds_survived/rounds_count
+#       a FRACTION despite the name (1/13 ships as 0.0769, not 7.69): 280/280.
+#       Read as a percent it matches 8/280 -- the NOTES unit trap, for this field too.
 #   traded_deaths_success_percentage == traded_deaths_succeed/traded_death_attempts
 #   trade_kills_success_percentage   == trade_kills_succeed/trade_kill_attempts
-# Both trade rates: 400/400, zero mismatches (398 and 388 exact, plus 2 and 12 rows
-# where attempts == 0 and the API reports the rate as 0 rather than null).
+#       both fractions, exact at 2dp through 4dp: 276/276 and 274/274 with 4 and 6
+#       zero-denominator rows where the API reports the rate as 0 rather than null.
 # The denominator is ATTEMPTS, not opportunities -- succeed/opportunities matches only
 # 290/400 and 256/400, so the two are easy to confuse on a small sample. Comparing at
 # full float precision instead of 4dp also makes attempts look wrong (266/400), which
@@ -913,10 +917,16 @@ def build_window(
 ) -> dict[str, Any]:
     """The last `last` matches, then Premier-only.
 
-    Sliced then filtered, not filtered then sliced -- see "Spec deviations". Sorted
-    ascending by finished_at so window[0] is oldest: the array is newest-first, so
-    matches[:30] silently gets the OLDEST 30 (preaim 10.60, reaction 661ms) --
-    plausible numbers, ~50ms wrong, caught by nothing.
+    Sliced then filtered, not filtered then sliced -- see "Spec deviations".
+
+    Sorted ascending by finished_at, then sliced from the END. Both halves of that
+    matter, and either one alone is a silent ~50ms error:
+      - The API returns matches NEWEST-first (matches[0] is 2026-08-01, matches[-1]
+        is 2026-04-21), so trusting the array order and taking matches[-30:] gets the
+        OLDEST 30 -- preaim 10.60 / reaction 661ms against the correct 9.86 / 612ms.
+      - After sorting ascending, dated[:30] gets that same oldest window.
+    Nothing in the output distinguishes either from the right answer: both are
+    plausible numbers under a heading that says "recent".
     """
     if last < 1:
         raise CoachError("--last must be at least 1")
@@ -1339,8 +1349,9 @@ def changed_block(rows: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
     compare them regardless of any warning label.
 
     PERM_SHUFFLES is 2000, not the spec's 200. At 200 the band for reaction_time
-    (51-58ms by seed) straddles its own delta (+54.1ms) and the verdict flips in
-    3-4 of 30 seeds. See "Spec deviations".
+    lands anywhere in 48.5-64.1ms depending on the seed, straddling that field's own
+    delta (+54.1ms), and the verdict flips in 8 of 30 seeds. At 2000 the band is
+    55.2-59.7ms and the verdict is the same in 30 of 30. See "Spec deviations".
     """
     n = len(rows)
     half = n // 2
@@ -2396,8 +2407,11 @@ format — a stat cited without its caveat is worse than a stat omitted:
   sample and the footnote explaining that will not fit.
 - Do NOT cite trade kills, traded-death rate, or trade attempt rates in any
   form. The traded-death and attempt rates measure whether TEAMMATES avenged this
-  player. Trade kills is the player's own duel, but its denominator is not printed
-  anywhere and the sentence explaining that does not fit here.
+  player. Trade kills is the player's own duel and IS citable in the longer formats
+  — the ban here is length, not validity: the data block carries four trade numbers
+  with two different denominators, and naming one without the clause that separates
+  it from the other three is how a reader ends up crediting the player's conversion
+  rate to their teammates. That clause does not fit in {limit} characters.
 - Do NOT cite anything from WHAT CHANGED if the block says the result is not an
   established trend. "Nothing here is a trend" is the honest reading and it is
   not worth characters.

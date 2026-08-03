@@ -94,7 +94,7 @@ They differ in what they are allowed to cite, not just in length.
 
 | | default | `--report` | `--discord` |
 |---|---|---|---|
-| Length | 4 observations | 3–5 sections, ~10k chars | **under 2,000 chars** |
+| Length | 4 observations | 3–5 sections, no cap | **under 2,000 chars** |
 | Winners-only (`*`) peer rows | may cite, marked | may cite, marked | **banned** |
 | Traded-death rate (teammate-dependent) | banned as a recommendation | banned as a recommendation | **banned entirely** |
 | Trade kills (the player's own duel) | allowed | allowed | **banned** — its denominator is not printed there |
@@ -117,10 +117,11 @@ a model asked for a length limit tends to narrate its own compliance.
 ## Two choices worth knowing about
 
 **The noise band uses 2,000 permutation shuffles at a fixed seed.** At 200 the band for
-`reaction_time` lands anywhere in 51–58ms depending on the seed, which straddles that
+`reaction_time` lands anywhere in 48.5–64.1ms depending on the seed, which straddles that
 field's own observed delta of +54.1ms — so whether the tool reports "your reaction time
-got worse" flips in 3–4 of 30 seeds. At 2,000 the band is stable, and the seed
-(`20260802`) is fixed so the same cache always yields the same verdict.
+got worse" flips in 8 of 30 seeds. At 2,000 the band tightens to 55.2–59.7ms and the
+verdict holds in 30 of 30, and the seed (`20260802`) is fixed so the same cache always
+yields the same answer.
 
 **Windowing slices, then filters.** `--last 30` means "take the 30 most recent matches,
 then keep the Premier ones," so the actual Premier window can be smaller than 30 (cob's
@@ -185,10 +186,13 @@ recent form. The count and the exclusions are both printed.
   ban and not a token blocklist.
 - **No pooled figure over an unverified denominator.** Pooling is restricted to
   `RATIO_DENOM`, whose entries were each checked row by row against every cached profile
-  at the 4 decimals the API rounds its rates to. Both trade rates are `succeed/attempts`
-  — 400/400 over 4 profiles, no mismatches — and counter-strafe is `good/all`, 815/815
-  over 820 rows. A stat whose denominator cannot be reproduced that way gets the API's
-  per-match average and no pooled number at all.
+  — at the precision that rate is actually published to, which differs per field. Both
+  trade rates are `succeed/attempts`, exact at 2–4dp; counter-strafe is `good/all`,
+  815/815 over 820 rows; `kd_ratio` is published to 2 decimals with round-half-up
+  (`5/8` ships as `0.63`, so a 4dp check fails it); and `rounds_survived_percentage`
+  ships as a *fraction* despite the name. Assuming one precision for all six makes two
+  correct denominators look broken. A stat whose denominator cannot be reproduced this
+  way gets the API's per-match average and no pooled number at all.
 
   Pooled values are summed from the API's own integer counters, never reconstructed from
   its published rates: those are rounded to 4 decimals, and reconstructing a numerator

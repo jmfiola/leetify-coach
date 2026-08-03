@@ -6,6 +6,19 @@ dataset, and turns that dataset into AI coaching observations.
 API investigation is complete — see [NOTES.md](../../../NOTES.md) for endpoints
 and schemas.
 
+> **This is the design as specified, not a description of the shipped tool.** It
+> is kept for the reasoning behind each guard — the traps, the cuts, and why a
+> number is omitted rather than rendered. Where the implementation departed from
+> it, the code carries the reason at the point of departure and
+> [README.md](../../../README.md) describes current behaviour. Concretely: the
+> module is ~2,950 lines rather than ~400; `rank` emits `first_rated` (the
+> trajectory spans all rated Premier matches, not the window) plus `window_delta`;
+> `trade_chain` carries six counters, not four; `PLAYER_CONTROLLED` bans only
+> `traded_deaths_success_percentage`, since trade kills turned out to be the
+> player's own duel; and the rank band and pillar-strength lines are derived at
+> runtime rather than hardcoded as they appear in the templates below. Verification
+> steps 1–11 below ARE current and runnable.
+
 ## Goals
 
 - Three commands: `fetch`, `stats`, `insights`.
@@ -467,9 +480,14 @@ render as separate labeled blocks with their scales stated.
 
 ### Rendered prompt
 
-**Every number below is computed from the current cache**, not illustrative —
-this block doubles as the renderer's acceptance criterion. Regenerate it if the
-cache is refreshed.
+Every number below was computed from the cache at the time of writing, but this
+block is **no longer the renderer's acceptance criterion** — the guards added
+since changed roughly a dozen of these figures, all in the direction of the
+corrections documented in NOTES.md. The trade chain shown here is the 100-match
+one under a 28-match heading; the peer table predates teammate exclusion and the
+`*` marks; scores are now player-first. `uv run leetify insights --dry-run` is
+the current output, and `/tmp/pins/verify.py`'s 20 pinned numbers are what a
+change is checked against. Read this block for the SHAPE, not the values.
 
 ```
 === YOU ===
@@ -671,21 +689,31 @@ field.
 4. `--last 0`, `-5`, `1`, `500` → all rejected or clamped, none crash, none
    silently widen the window.
 5. Trade chain at `--last 100` reproduces exactly: deaths 1038, opportunities
-   358, attempts 323, succeed 153, `traded_death_rate` 42.7%,
-   `traded_death_opportunity_rate` 34.5%. If the opportunity rate comes out near
-   42% or 15%, the wrong denominator is wired up.
+   358, attempts 323, succeed 153, plus the mirror counters `kill_attempts` 464
+   and `kill_succeed` 246. `traded_death_opportunity_rate` is 34.5%. If the
+   opportunity rate comes out near 42% or 15%, the wrong denominator is wired up.
+   There is no `traded_death_rate` field — the success rate is
+   `traded_deaths_success_percentage` over **attempts** (43.3% per-match mean,
+   47.4% pooled). `153/358` = 42.7% is succeed/*opportunities*, the wrong
+   denominator this very step warns about, so do not pin it.
 6. Rename `traded_death_opportunities` → `traded_deaths_opportunities` in the
    source → startup raises naming that field, rather than emitting a rate built
    on a zero sum.
-7. `peers.traded_deaths_success_percentage` is **absent** with one cached lobby
-   (`n_lobbies < 4`), and the omission is listed in the rendered prompt.
+7. `peers.traded_deaths_success_percentage` is **absent** with one cached lobby,
+   and the omission is listed in the rendered prompt. The reason is the
+   outcome-linked gate, not the lobby floor: it reads "outcome-linked: the player
+   won only 0 sampled lobby/lobbies (need 2 to compare wins to wins)". The
+   unmarked stats are the ones that hit `MIN_PEER_LOBBIES` ("only 1 lobbies
+   contributed (need 4)").
 8. `uv run leetify insights --dry-run` → prompt matches the rendered example;
    every number carries a unit; pillars are in two separate blocks.
 9. `uv run leetify insights` → exactly 4 observations, each with WHAT/WHY/DO, at
    least one about a strength, none containing "work on" or "focus on", none
    basing a recommendation on trade success rate.
 10. Truncate `cache/matches_<id>.json` mid-array → exit 1 with the
-    unreadable-cache message, no traceback. Delete `preaim` from one match → one
-    warning and `recent.means.preaim.n` is 27 rather than 28. Replace the array
-    with `[]` → "no matches in window", exit 1.
+    unreadable-cache message, no traceback. Delete `preaim` from one match →
+    `recent.means.preaim.n` is 27 while `window.size` stays 28; the per-field `n`
+    IS the disclosure, so no warning is printed (one per missing field across 16
+    fields would bury the ones that matter, like a dropped timestamp). Replace the
+    array with `[]` → "no matches in window", exit 1.
 11. `fetch --steam64-id <other>` → separate cache files, no blending.

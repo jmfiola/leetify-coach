@@ -1256,6 +1256,19 @@ def rank_block(profile: Mapping[str, Any], window: Mapping[str, Any]) -> dict[st
                 "decayed": out["listed_premier"] is None,
             }
         )
+        # The trajectory spans 3.5 months; every stat it is set against spans the last
+        # two weeks. Calling +4,031 "the one movement with a real effect size" and then
+        # "trust it over any per-stat comparison" points the reader at a climb that
+        # mostly predates the window -- inside which cob is -464 over 21 rated games and
+        # Eric -120 over 26. Both directions are real; they are different questions, so
+        # the block states both rather than picking one.
+        in_window = [
+            r["rank"] for r in window.get("rows") or []
+            if isinstance(r, Mapping) and r.get("rank")
+        ]
+        if len(in_window) >= 2:
+            out["window_delta"] = int(in_window[-1] - in_window[0])
+            out["window_rated_matches"] = len(in_window)
     return out
 
 
@@ -2520,11 +2533,25 @@ def support_block(data: Mapping[str, Any]) -> str:
 
     rank = data.get("rank") or {}
     if rank.get("delta") is not None and rank.get("rated_matches"):
-        lines.append(
+        span = rank.get("span") or ["", ""]
+        line = (
             f"The rank trajectory ({int(rank['delta']):+,} elo over "
-            f"{rank['rated_matches']} rated games) is the one movement with a real "
-            "effect size. Trust it over any per-stat comparison."
+            f"{rank['rated_matches']} rated games, {span[0]} to {span[1]}) is the "
+            "largest movement in the data. It is also the widest: it spans months, "
+            "while every stat below spans only the match window."
         )
+        # Naming the within-window figure is what stops "trust the trajectory over any
+        # per-stat comparison" from reading as "the player is climbing right now" when
+        # the window itself is flat or down.
+        if rank.get("window_delta") is not None:
+            wd = int(rank["window_delta"])
+            line += (
+                f" Inside the window it is {wd:+,} over "
+                f"{rank['window_rated_matches']} rated games. Use the long trajectory "
+                "for where they have got to and the window figure for current form; do "
+                "not cite one as evidence for the other."
+            )
+        lines.append(line)
 
     pillars = (data.get("rolling") or {}).get("pillars_percentile") or {}
     if any(pillars.values()):

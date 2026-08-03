@@ -16,7 +16,7 @@ import subprocess
 import sys
 import time
 from collections.abc import Iterable, Mapping, Sequence
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -213,6 +213,58 @@ def iso(dt: datetime) -> str:
     return dt.astimezone(UTC).replace(microsecond=0).isoformat().replace("+00:00", "Z")
 
 
+def parse_ts(value: Any) -> str | None:
+    """Validate finished_at. Returns the original string, or None if unusable.
+
+    finished_at is the only field the tool both sorts on and prints, and it is
+    never passed through num(). Four shapes reach here and each fails differently
+    if trusted:
+
+      - epoch millis (1785000000000): a `str < int` TypeError in the sort.
+      - "not-a-date": prints verbatim as the window's end date.
+      - "2099-01-01T...": asserts a 73-year window as "solid".
+      - "01-08-2026 03:12:38" (DD-MM-YYYY, the same instant): sorts LEXICALLY
+        before every ISO string, so the newest match silently falls out of the
+        window and an older one takes its place -- K/D 1.39 -> 1.29, record
+        12W-14L -> 11W-15L, nothing in the output signalling the swap.
+
+    The last one is why validating beats coercing: a value that is still truthy
+    and still sortable is the dangerous case, so the only safe move is to drop
+    it and say so. Returning the ORIGINAL string (not a reformatted one) keeps
+    the printed dates byte-identical to the API's.
+    """
+    if not isinstance(value, str) or not value:
+        return None
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=UTC)
+    # A match cannot finish in the future. One day of slack absorbs clock skew
+    # between this machine and Leetify's without admitting a 2099 timestamp.
+    if parsed > datetime.now(UTC) + timedelta(days=1):
+        return None
+    return value
+
+
+def first_stats_row(match: Any) -> Mapping[str, Any] | None:
+    """The player's own row out of a match's `stats`, or None.
+
+    `stats` is truthy for a dict and for a non-empty string, and neither is
+    indexable the way the code assumes: {'0': {...}} raises KeyError: 0, and
+    'oops' yields the character 'o', which reaches normalize_row's one unguarded
+    .get() as an AttributeError. peer_benchmarks already type-guards its rows;
+    the main match array had no equivalent.
+    """
+    if not isinstance(match, Mapping):
+        return None
+    stats = match.get("stats")
+    if not isinstance(stats, list) or not stats:
+        return None
+    return stats[0] if isinstance(stats[0], Mapping) else None
+
+
 def normalize_row(row: Mapping[str, Any]) -> dict[str, Any]:
     """One player's per-match stats -> canonical names and units.
 
@@ -357,8 +409,9 @@ def peer_benchmarks(
             value = _peer_value(mine, field)
             if value is not None:
                 my_vals[field].append(value)
-        if latest is None or (doc.get("finished_at") or "") > (latest[0] or ""):
-            latest = (doc.get("finished_at") or "", mine, others)
+        lobby_ts = parse_ts(doc.get("finished_at")) or ""
+        if latest is None or lobby_ts > latest[0]:
+            latest = (lobby_ts, mine, others)
 
     out: dict[str, Any] = {
         "source": "/v2/matches/{id} - the other players in the player's own lobbies",
@@ -486,9 +539,10 @@ def peer_match_ids(
         if isinstance(m, Mapping) and m.get("rank_type") == PREMIER
     }
     dated = [
-        (m.get("finished_at") or "", str(m.get("id")))
+        (ts, str(m.get("id")))
         for m in matches
         if isinstance(m, Mapping) and str(m.get("id")) in premier
+        and (ts := parse_ts(m.get("finished_at"))) is not None
     ]
     dated.sort(reverse=True)
     return [mid for _ts, mid in dated[:limit]]
@@ -623,21 +677,25 @@ def build_window(
         for m in profile.get("recent_matches") or []
         if isinstance(m, Mapping)
     }
-    dated: list[Mapping[str, Any]] = []
+    dated: list[tuple[str, Mapping[str, Any]]] = []
     dropped_no_timestamp = 0
     for m in matches:
-        if not isinstance(m, Mapping) or not m.get("finished_at"):
+        ts = parse_ts(m.get("finished_at")) if isinstance(m, Mapping) else None
+        if ts is None:
             dropped_no_timestamp += 1
             continue
-        dated.append(m)
+        dated.append((ts, m))
     if dropped_no_timestamp:
         print(
-            f"warning: dropped {dropped_no_timestamp} match(es) with no finished_at",
+            f"warning: dropped {dropped_no_timestamp} match(es) with no usable "
+            "finished_at (missing, malformed, or in the future)",
             file=sys.stderr,
         )
-    # finished_at is the one field never passed through num(); a null raises TypeError.
-    dated.sort(key=lambda m: m.get("finished_at") or "")
-    sliced = dated[-last:]
+    # Sorting the validated string, not the raw field: see parse_ts. An unusable
+    # timestamp is dropped and counted rather than sorted, because the failure it
+    # causes -- a different match in the window -- is invisible in the output.
+    dated.sort(key=lambda pair: pair[0])
+    sliced = [m for _ts, m in dated[-last:]]
 
     rows: list[dict[str, Any]] = []
     kept: list[Mapping[str, Any]] = []
@@ -655,14 +713,14 @@ def build_window(
             # nothing real and removes the one path to a mislabelled window.
             excluded_non_premier += 1
             continue
-        stats = m.get("stats")
-        if not stats:          # an empty list is an IndexError, and that is the shape
+        stats_row = first_stats_row(m)
+        if stats_row is None:  # an empty list is an IndexError, and that is the shape
             skipped += 1       # a private profile most plausibly returns
             if not warned:
-                print("warning: skipping match(es) with no stats rows", file=sys.stderr)
+                print("warning: skipping match(es) with no usable stats row", file=sys.stderr)
                 warned = True
             continue
-        row = normalize_row(stats[0])
+        row = normalize_row(stats_row)
         row["match_id"] = str(m.get("id"))
         row["finished_at"] = m.get("finished_at")
         row["map_name"] = m.get("map_name")
@@ -856,7 +914,10 @@ def rank_block(profile: Mapping[str, Any], window: Mapping[str, Any]) -> dict[st
         rank = num(m, "rank")
         if not rank:                      # 0 and None are both unrated
             continue
-        dated.append((m.get("finished_at") or "", rank))
+        ts = parse_ts(m.get("finished_at"))
+        if ts is None:                    # would sort wrong and mis-order the trajectory
+            continue
+        dated.append((ts, rank))
     dated.sort()
     ranks = profile.get("ranks") if isinstance(profile.get("ranks"), Mapping) else {}
     listed = num(ranks, "premier")
@@ -1066,8 +1127,8 @@ def aggregate(
     """The whole insights.json, assembled. Pure: no I/O, no network."""
     assert_tables_total()
     rows_for_names = [
-        m["stats"][0] for m in matches
-        if isinstance(m, Mapping) and m.get("stats")
+        row for m in matches
+        if (row := first_stats_row(m)) is not None
     ]
     # Only meaningful with data to check against. On an empty cache every field is
     # trivially "missing", and reporting that as a naming bug hides the real problem.

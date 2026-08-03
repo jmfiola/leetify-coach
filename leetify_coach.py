@@ -2582,10 +2582,27 @@ def support_block(data: Mapping[str, Any]) -> str:
             "largest movement in the data. It is also the widest: it spans months, "
             "while every stat below spans only the match window."
         )
+        # A decayed rating makes every window match unrated (rank: 0), so there is no
+        # within-window figure at all -- and the trajectory can then END BEFORE the
+        # window begins: Ben's runs to 2026-07-04 against a window starting 2026-07-10,
+        # zero overlap. Saying only "it spans months" invites -883 to be read as this
+        # window's decline when the window contains none of it.
+        if (
+            rank.get("window_delta") is None
+            and span[1] and (data.get("window") or {}).get("start")
+            and span[1] < (data["window"]["start"] or "")[:10]
+        ):
+            line += (
+                f" It ends on {span[1]}, BEFORE the window opens on "
+                f"{data['window']['start'][:10]} — none of that movement happened in "
+                "the matches below, and the window's own matches are unrated, so there "
+                "is no current-form elo figure. Do not present the trajectory as this "
+                "window's direction."
+            )
         # Naming the within-window figure is what stops "trust the trajectory over any
         # per-stat comparison" from reading as "the player is climbing right now" when
         # the window itself is flat or down.
-        if rank.get("window_delta") is not None:
+        elif rank.get("window_delta") is not None:
             wd = int(rank["window_delta"])
             line += (
                 f" Inside the window it is {wd:+,} over "

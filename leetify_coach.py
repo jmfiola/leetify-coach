@@ -852,12 +852,18 @@ def per_map_block(rows: Sequence[Mapping[str, Any]]) -> tuple[dict[str, Any], di
         if len(group) < MIN_MAP_MATCHES:
             excluded[map_name] = len(group)
             continue
-        kept[map_name] = {
-            "matches": len(group),
-            "mean_rating": _leaf(mean([r.get("leetify_rating") for r in group]), "delta"),
-            "mean_adr": _leaf(mean([r.get("adr") for r in group]), "adr"),
-            "record": record_of(group),
-        }
+        entry: dict[str, Any] = {"matches": len(group), "record": record_of(group)}
+        # MIN_MAP_MATCHES gated on row count, so a map with 3 rows and 1 non-null
+        # rating rendered a 1-sample mean under the label "3". Gating each mean on
+        # its OWN value count is the same discipline recent_block applies, and the
+        # count is stored so the renderer can show it when it differs.
+        for key, field, unit in (("rating", "leetify_rating", "delta"), ("adr", "adr", "adr")):
+            vals = [r.get(field) for r in group if r.get(field) is not None]
+            entry[f"mean_{key}"] = (
+                _leaf(mean(vals), unit) if len(vals) >= MIN_MAP_MATCHES else None
+            )
+            entry[f"n_{key}"] = len(vals)
+        kept[map_name] = entry
     return kept, excluded
 
 
@@ -1527,6 +1533,7 @@ def render_prompt(data: Mapping[str, Any]) -> str:
     if per_map:
         add("")
         add(f"=== PER-MAP, PREMIER, >={MIN_MAP_MATCHES} MATCHES ===")
+        thin: list[str] = []
         for map_name, e in per_map.items():
             r = e["record"]
             tie = f"-{r['ties']}T" if r["ties"] else ""
@@ -1536,6 +1543,14 @@ def render_prompt(data: Mapping[str, Any]) -> str:
                 f"ADR {fmt((e.get('mean_adr') or {}).get('value'), 'adr')}   "
                 f"{r['wins']}W-{r['losses']}L{tie}"
             )
+            # The match count is the row count; a mean over fewer values must say so,
+            # or a 1-sample mean reads as an N-match average.
+            for key, label in (("rating", "rating"), ("adr", "ADR")):
+                n = e.get(f"n_{key}")
+                if n is not None and n < e["matches"]:
+                    thin.append(f"{map_name} {label} over {n} of {e['matches']}")
+        if thin:
+            add("(fewer matches than the count shown: " + ", ".join(thin) + ")")
         excluded = data.get("per_map_excluded") or {}
         if excluded:
             add(

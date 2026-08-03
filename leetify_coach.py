@@ -674,6 +674,225 @@ def build_window(
     }
 
 
+def record_of(rows: Sequence[Mapping[str, Any]]) -> dict[str, int]:
+    """Outcomes from profile.recent_matches[].outcome, joined on id.
+
+    Verified: agrees with the initial_team_number + team_scores derivation on
+    100/100 matches. Ties are real (15:15 draws), so this is not binary.
+    Unresolvable outcomes count as `unknown` so the record sums to the window size.
+    """
+    rec = {"wins": 0, "losses": 0, "ties": 0, "unknown": 0}
+    for row in rows:
+        key = {"win": "wins", "loss": "losses", "tie": "ties"}.get(row.get("outcome"))
+        rec[key or "unknown"] += 1
+    return rec
+
+
+def recent_block(window: Mapping[str, Any]) -> dict[str, Any]:
+    """Per-field means over the window, plus the trade chain and HS%."""
+    rows = window["rows"]
+    rounds = sum(r.get("rounds_count") or 0 for r in rows)
+    means: dict[str, Any] = {}
+    dropped: list[str] = []
+
+    for field in COACHING_FIELDS:
+        unit = unit_for(field)
+        if field in COUNT_FIELDS:
+            # Per round, not per match: rounds_count is 9-30, so an unweighted
+            # per-match mean lets a 9-round blowout count as much as an overtime.
+            total = sum(r.get(field) or 0 for r in rows)
+            n = sum(1 for r in rows if r.get(field) is not None)
+            value = total / rounds if rounds and n else None
+        else:
+            vals = [r.get(field) for r in rows]
+            value = mean(vals)
+            n = sum(1 for v in vals if v is not None)
+        if value is None:
+            dropped.append(field)      # rendered as "<label> n/a", never silently omitted
+            continue
+        entry: dict[str, Any] = {"mean": round(value, 4), "n": n, "unit": unit}
+        if field in LOWER_IS_BETTER:
+            entry["lower_is_better"] = True
+        if field in PLAYER_CONTROLLED:
+            entry["player_controlled"] = PLAYER_CONTROLLED[field]
+        if field == "utility_on_death_avg":
+            entry["annotation"] = "rises in matches you win"
+        if field == "traded_death_opportunity_rate":
+            entry["annotation"] = "upper bound; clutches are untradeable by construction"
+            entry["upper_bound_on_positioning"] = True
+        means[field] = entry
+
+    chain = {
+        "deaths":        int(sum(r.get("total_deaths") or 0 for r in rows)),
+        "opportunities": int(sum(r.get("traded_death_opportunities") or 0 for r in rows)),
+        "attempts":      int(sum(r.get("traded_death_attempts") or 0 for r in rows)),
+        "succeed":       int(sum(r.get("traded_deaths_succeed") or 0 for r in rows)),
+    }
+    kills = sum(r.get("total_kills") or 0 for r in rows)
+    hs = sum(r.get("total_hs_kills") or 0 for r in rows)
+    out: dict[str, Any] = {
+        "record": record_of(rows),
+        "rounds": int(rounds),
+        "means": means,
+        "trade_chain": chain,
+        "dropped_fields": dropped,
+    }
+    if kills:
+        # accuracy_head is headshot accuracy per SHOT (11.0%). This is HS% of kills
+        # (27.3%). Off by 2.6x, and the low number makes a model prescribe HS-only DM.
+        out["hs_pct"] = {"value": round(100.0 * hs / kills, 2), "unit": "pct"}
+    return out
+
+
+def _leaf(value: float | None, unit: str | None, digits: int = 4) -> dict[str, Any] | None:
+    return None if value is None else {"value": round(value, digits), "unit": unit}
+
+
+def per_map_block(rows: Sequence[Mapping[str, Any]]) -> tuple[dict[str, Any], dict[str, int]]:
+    """Per-map rating/ADR/record, gated at MIN_MAP_MATCHES. Premier-only by construction."""
+    by_map: dict[str, list[Mapping[str, Any]]] = {}
+    for row in rows:
+        by_map.setdefault(row.get("map_name") or "unknown", []).append(row)
+    kept: dict[str, Any] = {}
+    excluded: dict[str, int] = {}
+    for map_name, group in sorted(by_map.items(), key=lambda kv: (-len(kv[1]), kv[0])):
+        if len(group) < MIN_MAP_MATCHES:
+            excluded[map_name] = len(group)
+            continue
+        kept[map_name] = {
+            "matches": len(group),
+            "mean_rating": _leaf(mean([r.get("leetify_rating") for r in group]), "delta"),
+            "mean_adr": _leaf(mean([r.get("adr") for r in group]), "adr"),
+            "record": record_of(group),
+        }
+    return kept, excluded
+
+
+def round_score(row: Mapping[str, Any]) -> str | None:
+    scores = row.get("team_scores")
+    if not isinstance(scores, list) or len(scores) != 2:
+        return None
+    vals = [num(s, "score") for s in scores if isinstance(s, Mapping)]
+    if len(vals) != 2 or any(v is None for v in vals):
+        return None
+    return f"{int(max(vals))}-{int(min(vals))}"
+
+
+def best_worst(rows: Sequence[Mapping[str, Any]]) -> tuple[list[dict], list[dict]]:
+    """Top and bottom matches by rating, capped at min(2, N//2) so they cannot overlap.
+
+    At N=3 an uncapped best[3]/worst[3] returns all 3 in both, presenting one match
+    as both the best and the worst game of the period. `worst` sorts ascending so
+    the true worst is first.
+    """
+    rated = [r for r in rows if r.get("leetify_rating") is not None]
+    cap = min(2, len(rated) // 2)
+    if cap < 1:
+        return [], []
+    ordered = sorted(rated, key=lambda r: r["leetify_rating"])
+    explain = ["kd_ratio", "adr", "preaim", "utility_on_death_avg"]
+
+    def entry(row: Mapping[str, Any]) -> dict[str, Any]:
+        return {
+            "id": row.get("match_id"),
+            "map": row.get("map_name"),
+            "date": (row.get("finished_at") or "")[:10],
+            "leetify_rating": _leaf(row.get("leetify_rating"), "delta"),
+            "round_score": round_score(row),
+            "explaining_stats": {
+                f: _leaf(row.get(f), unit_for(f))
+                for f in explain if row.get(f) is not None
+            },
+        }
+
+    return [entry(r) for r in reversed(ordered[-cap:])], [entry(r) for r in ordered[:cap]]
+
+
+def rank_block(profile: Mapping[str, Any], window: Mapping[str, Any]) -> dict[str, Any]:
+    """The elo trajectory -- the only trend in the dataset with a real effect size.
+
+    From profile.recent_matches[].rank. The Premier matches with rank: 0
+    (placement/unrated) must be excluded or the delta is nonsense.
+    """
+    dated: list[tuple[str, float]] = []
+    for m in profile.get("recent_matches") or []:
+        if not isinstance(m, Mapping) or m.get("rank_type") != PREMIER:
+            continue
+        rank = num(m, "rank")
+        if not rank:                      # 0 and None are both unrated
+            continue
+        dated.append((m.get("finished_at") or "", rank))
+    dated.sort()
+    ranks = profile.get("ranks") if isinstance(profile.get("ranks"), Mapping) else {}
+    listed = num(ranks, "premier")
+    out: dict[str, Any] = {
+        "listed_premier": None if listed in (None, 0) else int(listed),
+        "rated_matches": len(dated),
+        "unrated_premier_excluded": sum(
+            1 for m in profile.get("recent_matches") or []
+            if isinstance(m, Mapping) and m.get("rank_type") == PREMIER and not num(m, "rank")
+        ),
+    }
+    if dated:
+        out.update(
+            {
+                "first_in_window": int(dated[0][1]),
+                "current": int(dated[-1][1]),
+                "peak": int(max(r for _t, r in dated)),
+                "delta": int(dated[-1][1] - dated[0][1]),
+                "span": [dated[0][0][:10], dated[-1][0][:10]],
+                # A null ranks.premier with rated games means DECAYED, not never
+                # played. Ben has ranks.premier: null and 27 games at ~19,461.
+                "decayed": out["listed_premier"] is None,
+            }
+        )
+    return out
+
+
+def rolling_block(profile: Mapping[str, Any]) -> dict[str, Any]:
+    """Leetify's own ~30-match rolling block. Not career -- trap 1.
+
+    Best fit N=30 at 1.38% error vs N=100 at 19.35%; winrate 0.4643 is exactly
+    13/28. Labelling it "career" next to a 30-match "recent" block ships the same
+    matches twice.
+    """
+    stats = normalize_rolling(profile.get("stats"))
+    rating = profile.get("rating") if isinstance(profile.get("rating"), Mapping) else {}
+    return {
+        # Two incompatible scales, deliberately in two dicts. aim/positioning/utility
+        # are 0-100 percentiles; the rest are signed deltas where 0.000 = average.
+        "pillars_percentile": {
+            k: _leaf(num(rating, k), "pct", 2)
+            for k in ("aim", "positioning", "utility")
+        },
+        "pillars_delta": {
+            **{k: _leaf(num(rating, k), "delta") for k in
+               ("clutch", "opening", "ct_leetify", "t_leetify")},
+            # Trap 5: mean diff +0.0055 against sd 0.1065, 95% CI [-0.0153, +0.0264].
+            "significant": False,
+            "note": "CT/T gap is noise ~20x the signal; do not build practice around a side",
+        },
+        "opening": {
+            "ct_duel_pct": _leaf(stats.get("ct_opening_duel_success_percentage"), "pct", 2),
+            "t_duel_pct": _leaf(stats.get("t_opening_duel_success_percentage"), "pct", 2),
+            "ct_aggression_pct": _leaf(stats.get("ct_opening_aggression_success_rate"), "pct", 2),
+            "t_aggression_pct": _leaf(stats.get("t_opening_aggression_success_rate"), "pct", 2),
+        },
+        "flashbang_hit_foe_per_flashbang": _leaf(
+            stats.get("flashbang_hit_foe_per_flashbang"), None, 3
+        ),
+        "note": "Leetify-computed over ~30 recent matches, not career",
+    }
+
+
+def career_block(profile: Mapping[str, Any]) -> dict[str, Any]:
+    """The only true career data in the API. There is no per-stat history."""
+    return {
+        "total_matches": int(num(profile, "total_matches") or 0) or None,
+        "first_match_date": profile.get("first_match_date"),
+    }
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="leetify", description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)

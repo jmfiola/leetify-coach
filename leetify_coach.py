@@ -1576,11 +1576,27 @@ def support_block(data: Mapping[str, Any]) -> str:
     if changed.get("omitted"):
         lines.append(f"No trend was testable: {changed['omitted']}")
     elif changed.get("fields"):
+        moved = list(changed["fields"])
         lines.append(
             "Cleared the noise band (these are the ONLY real trends): "
-            + ", ".join(LABELS.get(f, f) for f in changed["fields"])
+            + ", ".join(LABELS.get(f, f) for f in moved)
             + f". Band from {changed.get('shuffles')} permutations."
         )
+        # A teammate-dependent stat can clear the band and then read as the one solid
+        # finding in the window, which collides with the hard rule against grounding
+        # any recommendation in trade rates. Eric's only out-of-band stat is trade
+        # kills; without this line the model's single "real trend" is unusable.
+        not_theirs = [f for f in moved if PLAYER_CONTROLLED.get(f) is False]
+        if not_theirs:
+            lines.append(
+                "Of those, "
+                + ", ".join(LABELS.get(f, f) for f in not_theirs)
+                + (" measures" if len(not_theirs) == 1 else " measure")
+                + " what TEAMMATES did, not this player. That moved, but no "
+                "recommendation may rest on them and they cannot be a success "
+                "criterion. If they are the only movement here, say the player is "
+                "stable and act on the benchmarked gaps instead."
+            )
         if changed.get("multiple_comparisons_warning"):
             lines.append(changed["multiple_comparisons_warning"])
     else:

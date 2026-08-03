@@ -2130,12 +2130,19 @@ characters** including markdown, or it cannot be sent. Aim for {target}.
 
 Format (Discord markdown — bold and dashes render, tables do NOT):
 
-**<name> — <rank>** · <N> Premier matches, <date range>
+**<name> — <rank>** · <N> Premier matches, <date range> · <if you mention
+stability at all, one clause here — never as the opening sentence>
 **Strength:** one sentence, one stat, its benchmark.
-**Fix 1:** one sentence naming the stat, its value, its peer median.
-→ one countable action, then "check: <number to beat>".
-**Fix 2:** same shape.
-_<one closing line on what this data cannot show.>_
+**Fix 1:** one sentence: the stat, its value, its peer median or pillar
+percentile, and the habit that probably produces it.
+→ one countable action on the same line — name the venue (aim_botz / DM / retake
+/ workshop / a live round) and the rep count — then "check: <number to beat>".
+**Fix 2:** the same three parts, in a different sentence shape from Fix 1 — do
+not reuse "against a ... peer median". OMIT this line entirely unless a second
+stat is genuinely below its benchmark; see the selection rule below.
+_<one closing line: which fix is a plain count or rate the player can verify
+themselves, and which rests on the thinner sample. Not a general disclaimer
+about the API.>_
 
 Because there is no room here for the caveat a number needs, this format is
 restricted to the numbers that need none. This is the whole point of the short
@@ -2150,8 +2157,10 @@ format — a stat cited without its caveat is worse than a stat omitted:
 - Do NOT cite anything from WHAT CHANGED if the block says the result is not an
   established trend. "Nothing here is a trend" is the honest reading and it is
   not worth characters.
-- Do NOT name a best or worst map. The per-map rows have no noise band and the
-  sentence saying so does not fit.
+- Do NOT name a best or worst map — those rows have no noise band and the
+  sentence saying so does not fit. You MAY name the one or two maps with the most
+  matches, by count, as where to spend the reps: that is a playtime fact, not a
+  performance claim.
 - Never write a p-value, correlation, r value, confidence interval, standard
   deviation, or "statistically significant". None are computed. The ban is on
   the quantity, not the wording: "explains most of", "roughly 3 in 10", "about a
@@ -2160,8 +2169,17 @@ format — a stat cited without its caveat is worse than a stat omitted:
   rounding. The one exception is the "check:" target, which is a goal rather
   than a measurement — anchor it to that stat's own value or its peer median.
 - Do not use the words "improve", "work on", "focus on", or "be more aware".
-- The strength's action is a live-match instruction (which role, which duels),
-  never a drill.
+- Pick a venue where that stat is actually produced: preaim and head-accuracy
+  move in deathmatch or while walking a map, because both depend on where the
+  crosshair already is when someone appears — a stationary bot-range rep never
+  rehearses that. Counter-strafe and spray move in aim_botz. Utility volume
+  moves in live buy rounds.
+- The strength's action is ONE live-match instruction the player can follow in
+  the next round — a role to claim, a duel to take, a call to make. One, not
+  three, and do not add a sentence restating why it is a strength.
+- Never mention the `*`, the table, a row, a percentile column, or a "noise
+  band". The reader has seen none of them — cite the number and its benchmark as
+  plain prose.
 - You cannot see where they die: no round timeline, no kill feed, no
   coordinates. Do not claim to know which angles they hold.
 - If you say the player is stable, use the data block's own count verbatim ("15
@@ -2176,7 +2194,14 @@ Output the message and nothing else: no preamble, no character count, no
 The reply is pasted straight into Discord, so anything that is not the message
 is a defect.
 
-Two fixes, not three. Under {limit} characters. Count before you answer.
+Pick the two lowest-percentile rows you are allowed to cite. Never write a fix
+for a stat that is at or above its peer median: if only one row is clearly below
+its benchmark, write ONE fix, say in a line that nothing else in this player's
+table sits below their own lobbies, and give the freed characters to the
+strength. A manufactured second fix is the worst thing this format can do -- it
+tells someone to work on something they are already winning at.
+
+At most two fixes. Under {limit} characters. Count before you answer.
 
 {data}
 """

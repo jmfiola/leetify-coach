@@ -1704,6 +1704,25 @@ def support_block(data: Mapping[str, Any]) -> str:
         )
         + ". Counts and sums over this window are arithmetic and are solid."
     )
+    # aggregate() has always stored privacy_mode; nothing read it. cmd_stats only
+    # errors when the mode is non-public AND no matches came back, so the realistic
+    # case -- matches visible but silently incomplete -- reached the model with no
+    # marker at all, and the fetch-time warning goes to a terminal nobody re-reads.
+    privacy = data.get("privacy_mode")
+    if privacy is not None and privacy != "public":
+        lines.append(
+            f"INCOMPLETE SAMPLE: this profile's privacy_mode is {privacy!r}, not "
+            "'public'. Matches Leetify is hiding are absent from every number above, "
+            "and there is no way to tell how many. Do not describe this window as "
+            "the player's recent form or as a complete picture, and do not treat a "
+            "low count as evidence they play rarely."
+        )
+    dropped = (window.get("dropped_no_timestamp") or 0) + (window.get("skipped") or 0)
+    if dropped:
+        lines.append(
+            f"{dropped} match(es) in range were unusable (no valid timestamp or no "
+            "stats row) and are in none of the numbers above."
+        )
 
     peers = data.get("peers") or {}
     benched = [k for k, v in peers.items() if isinstance(v, dict) and "p50" in v]

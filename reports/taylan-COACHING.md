@@ -1,0 +1,8 @@
+**Peach — Premier 13,608** · 22 Premier matches, 2026-07-21 to 2026-07-29 · 15 of 16 tracked stats are flat, and the rank is up +8,225 over the last 65 rated games.
+**Strength:** 1.047 flashes per round against a 0.241 peer median across the 59 players in your own lobbies — 100th percentile, and utility is your one pillar above the middle at 59.
+→ Take the support slot on every execute and say it in comms: you throw the flash, someone else takes the first duel off it. Call the pairing pre-round so two of you never burn flashes into the same doorway, and stay the one who re-flashes for the retake rather than peeking it yourself.
+**Fix 1:** Preaim is 14.64° against a 10.72° peer median — 14th percentile in those lobbies, with the aim pillar at 44.
+→ Ten minutes before you queue, 100 reps of one pattern in a bot range: counter-strafe to a full stop with the crosshair already at head height, then shoot. Any rep where the crosshair arrives after the stop gets re-run and does not count toward the 100. Check: 10.72°.
+**Fix 2:** HE is 0.094 per round against a 0.345 peer median — 10th percentile, your lowest row in the table, next to flash volume at the top of it.
+→ Buy one HE every full-buy round and give it a fixed job: it leaves your hand with the first flash of the execute, the same reflex you already have for the smoke. Count the rounds you bought one and threw it. Check: 0.345 per round.
+_This is per-match totals only: no round timeline, no kill feed, no positions. It cannot show where in a round you died, which duels you chose to take, or what was happening around you when you took them — so both fixes are volume knobs, not a verdict on your decision-making._

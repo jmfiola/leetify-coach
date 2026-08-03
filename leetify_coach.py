@@ -1099,6 +1099,330 @@ def cmd_stats(args: argparse.Namespace) -> int:
     return 0
 
 
+def fmt(value: float | None, unit: str | None, digits: int | None = None) -> str:
+    """One number, one unit, always labelled. `delta` carries an explicit sign --
+    without it the model cannot tell above-average from below."""
+    if value is None:
+        return "n/a"
+    if unit == "pct":
+        return f"{value:.{1 if digits is None else digits}f}%"
+    if unit == "ms":
+        return f"{value:.0f}ms"
+    if unit == "deg":
+        return f"{value:.2f}°"
+    if unit == "usd":
+        return f"${value:.0f}"
+    if unit == "adr":
+        return f"{value:.1f}"
+    if unit == "delta":
+        return f"{value:+.3f}"
+    if unit == "per_round":
+        return f"{value:.3f}/round"
+    return f"{value:.{2 if digits is None else digits}f}"
+
+
+def _ordinal(n: float) -> str:
+    """69th, 71st, 83rd. `f"{n:.0f}th"` yields "71th", which reads as a typo and
+    invites the model to treat the whole table as sloppy."""
+    i = int(round(n))
+    suffix = "th" if i % 100 in (11, 12, 13) else {1: "st", 2: "nd", 3: "rd"}.get(i % 10, "th")
+    return f"{i}{suffix}"
+
+
+def _band_for(rating: int) -> str:
+    for floor, label in PREMIER_BANDS:
+        if rating >= floor:
+            return label
+    return PREMIER_BANDS[-1][1]
+
+
+def calibration_line(data: Mapping[str, Any]) -> str:
+    """Gap 2. Three cases, because ranks.premier being null does not mean unranked.
+
+    Ben (76561198046528924) has ranks.premier: null and 27 rated Premier games at
+    ~19,461 elo -- the highest-ranked of the five friends. Reading only
+    ranks.premier would tell him he has no Premier rank.
+    """
+    rank = data.get("rank") or {}
+    listed = rank.get("listed_premier")
+    current = rank.get("current")
+    if listed:
+        return f"a Premier {listed:,} player ({_band_for(int(listed))})"
+    if current:
+        return (
+            f"a player whose Premier rating has decayed off their profile; their most "
+            f"recent rated Premier game was at {int(current):,} "
+            f"({_band_for(int(current))}). Treat {int(current):,} as their level"
+        )
+    return (
+        "a player with no Premier rating on record (they play mostly Competitive, "
+        "which uses a different 0-9 scale). Do not cite a rank number. Calibrate to "
+        "solid ranked play"
+    )
+
+
+def render_prompt(data: Mapping[str, Any]) -> str:
+    """insights.json -> the labelled data block. Absent blocks are skipped."""
+    out: list[str] = []
+    add = out.append
+    rank = data.get("rank") or {}
+    career = data.get("career") or {}
+    window = data.get("window") or {}
+    size = window.get("size") or 0
+
+    add("=== YOU ===")
+    name = data.get("name") or "this player"
+    if rank.get("current"):
+        line = f"{name}: Premier {int(rank['current']):,}"
+        if rank.get("peak"):
+            line += f" (peak {int(rank['peak']):,})"
+        if rank.get("delta") is not None and rank.get("rated_matches"):
+            line += (
+                f" — {int(rank['delta']):+,} over the last "
+                f"{rank['rated_matches']} rated games"
+            )
+        if rank.get("decayed"):
+            line += " [rating has decayed off the profile; this is from their match history]"
+        add(line)
+    else:
+        add(f"{name}: no Premier rating on record (Competitive uses a different 0-9 scale)")
+    if career.get("total_matches"):
+        add(
+            f"{int(career['total_matches']):,} matches since "
+            f"{(career.get('first_match_date') or '')[:7]}. "
+            "No per-stat career data exists in the API."
+        )
+
+    rolling = data.get("rolling") or {}
+    pct = rolling.get("pillars_percentile") or {}
+    if any(pct.values()):
+        add("")
+        add("=== SKILL PILLARS (percentile 0-100 vs players near your rank, higher better) ===")
+        add("  ".join(f"{k} {fmt(v['value'], None, 0)}" for k, v in pct.items() if v))
+    delta = rolling.get("pillars_delta") or {}
+    if any(isinstance(v, dict) for v in delta.values()):
+        add("")
+        # Two incompatible scales, two blocks. Shown one list, a model ranks them and
+        # concludes `opening 0.01` is the worst attribute by 1000x. It is not.
+        add("=== SKILL PILLARS (signed rating delta, 0.000 = average — a DIFFERENT scale) ===")
+        parts = [
+            f"{k} {fmt(v['value'], 'delta')}"
+            for k in ("clutch", "opening") if isinstance((v := delta.get(k)), dict)
+        ]
+        side = [
+            f"{k.split('_')[0].upper()} {fmt(v['value'], 'delta')}"
+            for k in ("ct_leetify", "t_leetify") if isinstance((v := delta.get(k)), dict)
+        ]
+        if side:
+            parts.append(f"({' / '.join(side)} — not distinguishable, n=~30)")
+        add("  ".join(parts))
+
+    recent = data.get("recent")
+    if recent and size:
+        rec = recent["record"]
+        add("")
+        add(
+            f"=== LAST {size} PREMIER MATCHES ("
+            f"{(window.get('start') or '')[:10]} -> {(window.get('end') or '')[:10]}, "
+            f"{recent.get('rounds', 0)} rounds, "
+            f"{rec['wins']}W-{rec['losses']}L-{rec['ties']}T) ==="
+        )
+        if window.get("excluded_non_premier"):
+            add(
+                f"({window['excluded_non_premier']} Competitive match(es) excluded "
+                "— different rank scale)"
+            )
+        if window.get("skipped"):
+            add(f"({window['skipped']} match(es) skipped — no stats rows)")
+        m = recent["means"]
+
+        def g(field: str, digits: int | None = None) -> str:
+            e = m.get(field)
+            return "n/a" if not e else fmt(e["mean"], e["unit"], digits)
+
+        add(f"rating   {g('leetify_rating')}")
+        add(
+            f"aim      preaim {g('preaim')} (lower better)   "
+            f"reaction {g('reaction_time')} (lower better)"
+        )
+        hs = recent.get("hs_pct")
+        add(
+            f"         head-acc {g('head_accuracy_pct')}   "
+            f"HS% of kills {fmt(hs['value'], 'pct') if hs else 'n/a'}   "
+            f"spray {g('spray_accuracy')}   "
+            f"counter-strafe {g('counter_strafing_shots_good_ratio')}"
+        )
+        add(f"frags    K/D {g('kd_ratio')}   ADR {g('adr')}")
+        add(
+            f"utility  flashes {g('flashbang_thrown')}   HE {g('he_thrown')}   "
+            f"molotov {g('molotov_thrown')}   smokes {g('smoke_thrown')}"
+        )
+        add(
+            f"         unthrown-on-death {g('utility_on_death_avg')} "
+            "(lower better; rises in matches you win)"
+        )
+        chain = recent.get("trade_chain") or {}
+        d_, o_, a_, s_ = (
+            chain.get(k) or 0 for k in ("deaths", "opportunities", "attempts", "succeed")
+        )
+        if d_ and o_:
+            add(
+                f"trading  of {d_:,} deaths, {o_:,} were tradeable "
+                f"({100.0 * o_ / d_:.1f}%) <- YOUR positioning"
+            )
+            add(
+                f"         of those {o_:,}, teammates attempted {a_:,} "
+                f"({100.0 * a_ / o_:.1f}%) and won {s_:,} "
+                f"({100.0 * s_ / o_:.1f}%) <- THEIR duels"
+            )
+            add(
+                f"         ({100.0 * o_ / d_:.1f}% is an upper bound: clutch and last-man "
+                "deaths are untradeable by construction)"
+            )
+        add(f"         trade kills {g('trade_kills_success_percentage')}")
+        op = rolling.get("opening") or {}
+        if any(op.values()):
+            add(
+                f"entry    CT opening duels "
+                f"{fmt((op.get('ct_duel_pct') or {}).get('value'), 'pct')}   "
+                f"T opening duels "
+                f"{fmt((op.get('t_duel_pct') or {}).get('value'), 'pct')}"
+            )
+            add(
+                f"         CT aggression "
+                f"{fmt((op.get('ct_aggression_pct') or {}).get('value'), 'pct')}   "
+                f"T aggression "
+                f"{fmt((op.get('t_aggression_pct') or {}).get('value'), 'pct')}   "
+                "(rolling ~30, Leetify-computed)"
+            )
+        # A stat with a short n is not the same as a stat over the whole window; the
+        # count is printed so the model cannot read a 3-match mean as a 28-match one.
+        short = {
+            f: e["n"] for f, e in m.items()
+            if e.get("n") is not None and e["n"] < size
+        }
+        if short:
+            add(
+                "fewer matches than the window: "
+                + ", ".join(f"{LABELS.get(f, f)} n={n}" for f, n in short.items())
+            )
+        if recent.get("dropped_fields"):
+            add(
+                "not available: "
+                + ", ".join(LABELS.get(f, f) for f in recent["dropped_fields"])
+            )
+
+    peers = data.get("peers") or {}
+    stats = {k: v for k, v in peers.items() if isinstance(v, dict) and "p50" in v}
+    if peers:
+        add("")
+        add(
+            f"=== VS PEERS IN YOUR OWN LOBBIES ({peers.get('n_players', 0)} players, "
+            f"{peers.get('n_lobbies', 0)} Premier matches, "
+            f"{peers.get('teammates_excluded', 0)} regular teammates excluded) ==="
+        )
+        if stats:
+            # Width 13, not 9: "0.224/round" is 11 chars and at 9 the you/p50 columns
+            # run together as "0.000/round0.224/round" -- two numbers read as one.
+            add(f"{'':<22}{'you':>13}{'peer p50':>13}{'your pctile':>13}")
+            for field, e in stats.items():
+                add(
+                    f"{LABELS.get(field, field):<22}"
+                    f"{fmt(e['you'], e['unit']):>13}"
+                    f"{fmt(e['p50'], e['unit']):>13}"
+                    f"{_ordinal(e['percentile']):>13}"
+                )
+        else:
+            add("(no peer stat cleared the sample-size guards — no benchmark is available)")
+        # A silently missing benchmark row is indistinguishable from a stat nobody
+        # measured, so the omissions are always printed.
+        omitted = peers.get("omitted") or {}
+        if omitted:
+            add(
+                "(omitted for insufficient peer data: "
+                + ", ".join(LABELS.get(f, f) for f in omitted)
+                + ")"
+            )
+
+    if not (recent and size):
+        # Never let an absent window read as a measured null result. Without this the
+        # no-data path prints "no stat moved outside its noise band", which asserts
+        # stability from zero matches.
+        add("")
+        add(
+            f"=== NO MATCH DATA ({size} matches in the window"
+            + (
+                f"; {window['excluded_non_premier']} Competitive excluded"
+                if window.get("excluded_non_premier") else ""
+            )
+            + ") ==="
+        )
+        add(
+            "No per-match stats are available for this player. Do not infer anything "
+            "about their play from the absence of data."
+        )
+        return "\n".join(out)
+
+    changed = data.get("changed") or {}
+    add("")
+    add("=== WHAT CHANGED (only stats outside the 95% noise band) ===")
+    if changed.get("omitted"):
+        add(f"(not computed: {changed['omitted']})")
+    else:
+        if changed.get("summary"):
+            add(changed["summary"])
+        for field, e in (changed.get("fields") or {}).items():
+            pctc = "" if e.get("pct_change") is None else f", {e['pct_change']:+.1f}%"
+            add(
+                f"{LABELS.get(field, field)} {fmt(e['first'], e['unit'])} -> "
+                f"{fmt(e['second'], e['unit'])} ({e['direction']}{pctc}, "
+                f"band +/-{fmt(e['band'], e['unit'])})"
+            )
+        if changed.get("multiple_comparisons_warning"):
+            add(f"NOTE: {changed['multiple_comparisons_warning']}")
+        if not changed.get("fields"):
+            add("(no stat moved outside its noise band — nothing here is a trend)")
+
+    per_map = data.get("per_map") or {}
+    if per_map:
+        add("")
+        add(f"=== PER-MAP, PREMIER, >={MIN_MAP_MATCHES} MATCHES ===")
+        for map_name, e in per_map.items():
+            r = e["record"]
+            tie = f"-{r['ties']}T" if r["ties"] else ""
+            add(
+                f"{map_name:<12}{e['matches']:<4}"
+                f"rating {fmt((e.get('mean_rating') or {}).get('value'), 'delta')}   "
+                f"ADR {fmt((e.get('mean_adr') or {}).get('value'), 'adr')}   "
+                f"{r['wins']}W-{r['losses']}L{tie}"
+            )
+        excluded = data.get("per_map_excluded") or {}
+        if excluded:
+            add(
+                f"(excluded <{MIN_MAP_MATCHES} matches: "
+                + ", ".join(f"{k.removeprefix('de_')} {v}" for k, v in excluded.items())
+                + ")"
+            )
+
+    best, worst = data.get("best") or [], data.get("worst") or []
+    if best or worst:
+        add("")
+        add("=== BEST / WORST RECENT ===")
+        for tag, group in (("best", best), ("worst", worst)):
+            for e in group:
+                ex = e.get("explaining_stats") or {}
+                bits = "  ".join(
+                    f"{LABELS.get(f, f)} {fmt(v['value'], v['unit'])}"
+                    for f, v in ex.items()
+                )
+                add(
+                    f"{tag:<6}{(e.get('map') or ''):<12}{e.get('date') or ''}  "
+                    f"{fmt((e.get('leetify_rating') or {}).get('value'), 'delta')}  "
+                    f"{e.get('round_score') or '?'}   {bits}"
+                )
+    return "\n".join(out)
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="leetify", description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
